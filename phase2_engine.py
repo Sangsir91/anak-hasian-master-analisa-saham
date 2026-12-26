@@ -1,0 +1,297 @@
+from __future__ import annotations
+import json
+import pandas as pd
+import streamlit as st
+from sqlalchemy import text
+
+PHASE21_DDL = """
+CREATE TABLE IF NOT EXISTS stock_technical_snapshot (
+ symbol TEXT NOT NULL, trade_date DATE NOT NULL, close NUMERIC(20,6),
+ ma20 NUMERIC(20,6), ma50 NUMERIC(20,6), ma200 NUMERIC(20,6),
+ rsi14 NUMERIC(12,6), macd NUMERIC(20,6), macd_signal NUMERIC(20,6),
+ bb_upper NUMERIC(20,6), bb_middle NUMERIC(20,6), bb_lower NUMERIC(20,6),
+ breakout_reference NUMERIC(20,6),
+ atr14 NUMERIC(20,6), avg_value20 NUMERIC(24,2), volume_ratio NUMERIC(16,6),
+ trend TEXT, daily_signal TEXT, swing_signal TEXT, updated_at TIMESTAMPTZ DEFAULT NOW(),
+ technical_score NUMERIC(8,2), trend_score NUMERIC(8,2), momentum_score NUMERIC(8,2),
+ volume_score NUMERIC(8,2), breakout_score NUMERIC(8,2), risk_score NUMERIC(8,2),
+ candidate_label TEXT, data_quality TEXT,
+ daily_entry NUMERIC(20,6), daily_stop_loss NUMERIC(20,6), daily_tp1 NUMERIC(20,6),
+ swing_entry NUMERIC(20,6), swing_stop_loss NUMERIC(20,6), swing_tp1 NUMERIC(20,6),
+ PRIMARY KEY(symbol, trade_date)
+);
+ALTER TABLE stock_technical_snapshot ADD COLUMN IF NOT EXISTS technical_score NUMERIC(8,2);
+ALTER TABLE stock_technical_snapshot ADD COLUMN IF NOT EXISTS trend_score NUMERIC(8,2);
+ALTER TABLE stock_technical_snapshot ADD COLUMN IF NOT EXISTS momentum_score NUMERIC(8,2);
+ALTER TABLE stock_technical_snapshot ADD COLUMN IF NOT EXISTS volume_score NUMERIC(8,2);
+ALTER TABLE stock_technical_snapshot ADD COLUMN IF NOT EXISTS breakout_score NUMERIC(8,2);
+ALTER TABLE stock_technical_snapshot ADD COLUMN IF NOT EXISTS risk_score NUMERIC(8,2);
+ALTER TABLE stock_technical_snapshot ADD COLUMN IF NOT EXISTS breakout_reference NUMERIC(20,6);
+ALTER TABLE stock_technical_snapshot ADD COLUMN IF NOT EXISTS candidate_label TEXT;
+ALTER TABLE stock_technical_snapshot ADD COLUMN IF NOT EXISTS data_quality TEXT;
+ALTER TABLE stock_technical_snapshot ADD COLUMN IF NOT EXISTS daily_entry NUMERIC(20,6);
+ALTER TABLE stock_technical_snapshot ADD COLUMN IF NOT EXISTS daily_stop_loss NUMERIC(20,6);
+ALTER TABLE stock_technical_snapshot ADD COLUMN IF NOT EXISTS daily_tp1 NUMERIC(20,6);
+ALTER TABLE stock_technical_snapshot ADD COLUMN IF NOT EXISTS swing_entry NUMERIC(20,6);
+ALTER TABLE stock_technical_snapshot ADD COLUMN IF NOT EXISTS swing_stop_loss NUMERIC(20,6);
+ALTER TABLE stock_technical_snapshot ADD COLUMN IF NOT EXISTS swing_tp1 NUMERIC(20,6);
+CREATE TABLE IF NOT EXISTS stock_dynamic_universe (
+ as_of_date DATE NOT NULL, symbol TEXT NOT NULL, liquidity_rank INTEGER NOT NULL,
+ avg_value20 NUMERIC(24,2), close NUMERIC(20,6), trend TEXT,
+ updated_at TIMESTAMPTZ DEFAULT NOW(), PRIMARY KEY(as_of_date,symbol)
+);
+"""
+WEIGHTS = {'trend': .25, 'momentum': .20, 'volume': .20, 'breakout': .20, 'risk': .15}
+
+def ensure_phase2_tables(engine):
+    with engine.begin() as conn:
+        for statement in PHASE21_DDL.split(';'):
+            if statement.strip(): conn.execute(text(statement))
+
+def _rsi(series, period=14):
+    delta=series.diff(); gain=delta.clip(lower=0).ewm(alpha=1/period,adjust=False,min_periods=period).mean()
+    loss=(-delta.clip(upper=0)).ewm(alpha=1/period,adjust=False,min_periods=period).mean()
+    rs=gain/loss.replace(0,float('nan')); out=100-(100/(1+rs))
+    return out.where(loss.ne(0),100)
+
+def _clip(v):
+    return max(0.0,min(100.0,float(v))) if pd.notna(v) else None
+
+def _score_row(c,m20,m50,m200,r,macd,signal,bb_up,bb_mid,bb_low,atr,volr,avgval,breakout_ref):
+    # Scoring rubric is an initial screening model; thresholds require out-of-sample validation.
+    if any(pd.isna(x) for x in [c,m20,m50,m200,r,macd,signal,bb_up,bb_mid,bb_low,atr,volr,avgval,breakout_ref]) or c<=0:
+        return None, (None,)*5, 'DATA INSUFFICIENT'
+    trend = 100 if c>m20>m50>m200 else 80 if c>m20 and m20>m50 else 60 if c>m50 and m50>m200 else 35 if c>m200 else 10
+    rsi_score = 100 if 55<=r<=68 else 80 if 50<=r<55 or 68<r<=72 else 55 if 45<=r<50 or 72<r<=78 else 20
+    macd_score = 100 if macd>signal and macd>0 else 75 if macd>signal else 40 if macd<=signal and macd>0 else 10
+    momentum = .55*rsi_score + .45*macd_score
+    volume = 100 if volr>=2 and avgval>=1_000_000_000 else 85 if volr>=1.5 else 70 if volr>=1.2 else 45 if volr>=0.8 else 20
+    # Breakout uses the prior 20-session high (excluding today's bar) to avoid confusing MA20 position with a true breakout.
+    breakout = 100 if c>breakout_ref and volr>=1.5 else 90 if c>breakout_ref else 80 if c>bb_up else 70 if c>=breakout_ref*0.98 else 60 if c>bb_mid else 35 if c>=bb_low else 10
+    atr_pct=atr/c*100
+    risk = 100 if 1<=atr_pct<=3.5 else 80 if .5<=atr_pct<1 or 3.5<atr_pct<=5 else 55 if atr_pct<=7 else 20
+    parts=(_clip(trend),_clip(momentum),_clip(volume),_clip(breakout),_clip(risk))
+    score=round(sum(v*w for v,w in zip(parts,WEIGHTS.values())),2)
+    label='STRONG CANDIDATE' if score>=85 else 'BUY CANDIDATE' if score>=75 else 'WATCHLIST' if score>=60 else 'AVOID'
+    return score,parts,label
+
+def calculate_snapshot(history: pd.DataFrame) -> pd.DataFrame:
+    if history.empty: return pd.DataFrame()
+    history=history.copy(); history['trade_date']=pd.to_datetime(history['trade_date'])
+    results=[]
+    for symbol,g in history.groupby('symbol',sort=False):
+        g=g.sort_values('trade_date').drop_duplicates('trade_date').copy()
+        if len(g)<20: continue
+        close=pd.to_numeric(g['close'],errors='coerce'); high=pd.to_numeric(g['high'],errors='coerce'); low=pd.to_numeric(g['low'],errors='coerce')
+        volume=pd.to_numeric(g['volume'],errors='coerce').fillna(0); value=close*volume
+        ma20=close.rolling(20,min_periods=20).mean(); ma50=close.rolling(50,min_periods=50).mean(); ma200=close.rolling(200,min_periods=200).mean()
+        rsi=_rsi(close); ema12=close.ewm(span=12,adjust=False).mean(); ema26=close.ewm(span=26,adjust=False).mean()
+        macd=ema12-ema26; macd_signal=macd.ewm(span=9,adjust=False).mean(); bb_mid=ma20
+        bb_std=close.rolling(20,min_periods=20).std(); bb_up=bb_mid+2*bb_std; bb_low=bb_mid-2*bb_std
+        prev=close.shift(1); tr=pd.concat([(high-low),(high-prev).abs(),(low-prev).abs()],axis=1).max(axis=1)
+        atr=tr.rolling(14,min_periods=14).mean(); avgval=value.rolling(20,min_periods=20).mean()
+        avgv=volume.rolling(20,min_periods=20).mean(); volr=volume/avgv.replace(0,float('nan'))
+        breakout_ref=high.shift(1).rolling(20,min_periods=20).max()
+        i=len(g)-1; c=close.iloc[i]; m20=ma20.iloc[i]; m50=ma50.iloc[i]; m200=ma200.iloc[i]; r=rsi.iloc[i]
+        if pd.isna(c) or pd.isna(avgval.iloc[i]): continue
+        trend='DATA INSUFFICIENT' if pd.isna(m200) else 'BULLISH' if c>m20>m50>m200 else 'BEARISH' if c<m20<m50<m200 else 'SIDEWAYS'
+        score,parts,label=_score_row(c,m20,m50,m200,r,macd.iloc[i],macd_signal.iloc[i],bb_up.iloc[i],bb_mid.iloc[i],bb_low.iloc[i],atr.iloc[i],volr.iloc[i],avgval.iloc[i],breakout_ref.iloc[i])
+        quality='OK' if score is not None else 'DATA INSUFFICIENT'
+        daily='STRONG CANDIDATE' if score is not None and score>=85 and c>m20 and macd.iloc[i]>macd_signal.iloc[i] and volr.iloc[i]>=1.5 else 'BUY CANDIDATE' if score is not None and score>=75 and c>m20 and macd.iloc[i]>macd_signal.iloc[i] and volr.iloc[i]>=1.2 else 'WATCHLIST' if score is not None and score>=60 else '—'
+        swing='STRONG CANDIDATE' if score is not None and score>=85 and c>m20>m50>m200 and macd.iloc[i]>macd_signal.iloc[i] else 'BUY CANDIDATE' if score is not None and score>=75 and c>m20>m50>m200 else 'WATCHLIST' if score is not None and score>=60 and c>m200 else '—'
+        results.append({'symbol':symbol,'trade_date':g.trade_date.iloc[i].date(),'close':c,'ma20':m20,'ma50':m50,'ma200':m200,'rsi14':r,'macd':macd.iloc[i],'macd_signal':macd_signal.iloc[i],'bb_upper':bb_up.iloc[i],'bb_middle':bb_mid.iloc[i],'bb_lower':bb_low.iloc[i],'breakout_reference':breakout_ref.iloc[i],'atr14':atr.iloc[i],'avg_value20':avgval.iloc[i],'volume_ratio':volr.iloc[i],'trend':trend,'daily_signal':daily,'swing_signal':swing,'technical_score':score,'trend_score':parts[0],'momentum_score':parts[1],'volume_score':parts[2],'breakout_score':parts[3],'risk_score':parts[4],'candidate_label':label,'data_quality':quality,'daily_entry':c if score is not None else None,'daily_stop_loss':round(float(c-1.5*atr.iloc[i]),2) if score is not None else None,'daily_tp1':round(float(c+2*atr.iloc[i]),2) if score is not None else None,'swing_entry':c if score is not None else None,'swing_stop_loss':round(float(c-2*atr.iloc[i]),2) if score is not None else None,'swing_tp1':round(float(c+3*atr.iloc[i]),2) if score is not None else None})
+    return pd.DataFrame(results)
+
+def refresh_phase2(engine):
+    query='''SELECT symbol,trade_date,open,high,low,close,volume FROM (SELECT symbol,trade_date,open,high,low,close,volume,ROW_NUMBER() OVER(PARTITION BY symbol ORDER BY trade_date DESC) rn FROM stock_eod_history) q WHERE rn<=260 ORDER BY symbol,trade_date'''
+    with engine.connect() as conn: history=pd.read_sql(text(query),conn)
+    snapshot=calculate_snapshot(history)
+    if snapshot.empty: return 0,0
+    records=snapshot.where(pd.notna(snapshot),None).to_dict('records')
+    insert=text('''INSERT INTO stock_technical_snapshot
+    (symbol,trade_date,close,ma20,ma50,ma200,rsi14,macd,macd_signal,bb_upper,bb_middle,bb_lower,breakout_reference,atr14,avg_value20,volume_ratio,trend,daily_signal,swing_signal,technical_score,trend_score,momentum_score,volume_score,breakout_score,risk_score,candidate_label,data_quality,daily_entry,daily_stop_loss,daily_tp1,swing_entry,swing_stop_loss,swing_tp1)
+    VALUES(:symbol,:trade_date,:close,:ma20,:ma50,:ma200,:rsi14,:macd,:macd_signal,:bb_upper,:bb_middle,:bb_lower,:breakout_reference,:atr14,:avg_value20,:volume_ratio,:trend,:daily_signal,:swing_signal,:technical_score,:trend_score,:momentum_score,:volume_score,:breakout_score,:risk_score,:candidate_label,:data_quality,:daily_entry,:daily_stop_loss,:daily_tp1,:swing_entry,:swing_stop_loss,:swing_tp1)
+    ON CONFLICT(symbol,trade_date) DO UPDATE SET close=EXCLUDED.close,ma20=EXCLUDED.ma20,ma50=EXCLUDED.ma50,ma200=EXCLUDED.ma200,rsi14=EXCLUDED.rsi14,macd=EXCLUDED.macd,macd_signal=EXCLUDED.macd_signal,bb_upper=EXCLUDED.bb_upper,bb_middle=EXCLUDED.bb_middle,bb_lower=EXCLUDED.bb_lower,breakout_reference=EXCLUDED.breakout_reference,atr14=EXCLUDED.atr14,avg_value20=EXCLUDED.avg_value20,volume_ratio=EXCLUDED.volume_ratio,trend=EXCLUDED.trend,daily_signal=EXCLUDED.daily_signal,swing_signal=EXCLUDED.swing_signal,technical_score=EXCLUDED.technical_score,trend_score=EXCLUDED.trend_score,momentum_score=EXCLUDED.momentum_score,volume_score=EXCLUDED.volume_score,breakout_score=EXCLUDED.breakout_score,risk_score=EXCLUDED.risk_score,candidate_label=EXCLUDED.candidate_label,data_quality=EXCLUDED.data_quality,daily_entry=EXCLUDED.daily_entry,daily_stop_loss=EXCLUDED.daily_stop_loss,daily_tp1=EXCLUDED.daily_tp1,swing_entry=EXCLUDED.swing_entry,swing_stop_loss=EXCLUDED.swing_stop_loss,swing_tp1=EXCLUDED.swing_tp1,updated_at=NOW()''')
+    with engine.begin() as conn: conn.execute(insert,records)
+    asof=max(snapshot.trade_date); ranked=snapshot[snapshot.trade_date==asof].sort_values(['avg_value20','symbol'],ascending=[False,True]).head(150).copy(); ranked['liquidity_rank']=range(1,len(ranked)+1)
+    rank_records=ranked[['symbol','liquidity_rank','avg_value20','close','trend']].where(pd.notna(ranked[['symbol','liquidity_rank','avg_value20','close','trend']]),None).to_dict('records')
+    rank_insert=text('''INSERT INTO stock_dynamic_universe(as_of_date,symbol,liquidity_rank,avg_value20,close,trend) VALUES(:asof,:symbol,:liquidity_rank,:avg_value20,:close,:trend) ON CONFLICT(as_of_date,symbol) DO UPDATE SET liquidity_rank=EXCLUDED.liquidity_rank,avg_value20=EXCLUDED.avg_value20,close=EXCLUDED.close,trend=EXCLUDED.trend,updated_at=NOW()''')
+    with engine.begin() as conn: conn.execute(rank_insert,[dict(r,asof=asof) for r in rank_records])
+    return len(snapshot),len(ranked)
+
+def render_phase2(engine):
+    ensure_phase2_tables(engine)
+    st.subheader('Phase 2.2.1 — Technical Scoring, Trading Plan & Backtesting')
+    st.caption('BUILD 2.2.1 | Dynamic Top 150 historis; Technical Score; breakout prior 20 sesi; portfolio backtest; position sizing; daily equity curve.')
+    if st.button('Jalankan / Perbarui Analisis — Phase 2.2.1',type='primary'):
+        with st.spinner('Menghitung indikator, skor, dan rencana transaksi...'):
+            n,topn=refresh_phase2(engine)
+        if n==0: st.warning('Belum ada data historis yang memenuhi minimal 20 sesi.')
+        else: st.success(f'Analisis Phase 2.2.1 diperbarui: {n:,} saham; Dynamic Top {topn} diperbarui.')
+    latest=pd.read_sql(text('SELECT MAX(trade_date) d FROM stock_technical_snapshot'),engine); asof=latest.iloc[0]['d']
+    if pd.isna(asof): st.info('Klik tombol analisis untuk membangun snapshot pertama.'); return
+    st.caption(f'Tanggal data analisis: {asof}')
+    params={'d':asof}
+    counts=pd.read_sql(text("SELECT COUNT(*) total,COUNT(*) FILTER(WHERE daily_signal<>'—') daily,COUNT(*) FILTER(WHERE swing_signal<>'—') swing,COUNT(*) FILTER(WHERE candidate_label='STRONG CANDIDATE') strong FROM stock_technical_snapshot WHERE trade_date=:d"),engine,params=params).iloc[0]
+    a,b,c,d=st.columns(4); a.metric('Saham dianalisis',f"{int(counts.total):,}"); b.metric('Daily aktif',f"{int(counts.daily):,}"); c.metric('Swing aktif',f"{int(counts.swing):,}"); d.metric('Strong Candidate',f"{int(counts.strong):,}")
+    tabs=st.tabs(['Dynamic Top 150','Daily Trading','Weekly Swing','Skor & Metodologi','Backtest Readiness'])
+    base='symbol,close,technical_score,candidate_label,trend,ma20,ma50,ma200,rsi14,macd,macd_signal,volume_ratio,avg_value20,atr14,breakout_reference,breakout_score,data_quality'
+    with tabs[0]:
+        df=pd.read_sql(text(f'''SELECT u.liquidity_rank,s.symbol,s.close,s.technical_score,s.candidate_label,s.trend,s.ma20,s.ma50,s.ma200,s.rsi14,s.macd,s.macd_signal,s.volume_ratio,s.avg_value20,s.atr14,s.data_quality FROM stock_dynamic_universe u JOIN stock_technical_snapshot s ON s.symbol=u.symbol AND s.trade_date=u.as_of_date WHERE u.as_of_date=:d ORDER BY u.liquidity_rank'''),engine,params=params)
+        st.dataframe(df,use_container_width=True,hide_index=True); st.download_button('Unduh Dynamic Top 150 CSV',df.to_csv(index=False).encode('utf-8-sig'),'dynamic_top150_phase2_1_1.csv','text/csv')
+    with tabs[1]:
+        cols=base+',daily_signal,daily_entry,daily_stop_loss,daily_tp1'
+        df=pd.read_sql(text(f"SELECT {cols} FROM stock_technical_snapshot WHERE trade_date=:d AND daily_signal<>'—' ORDER BY technical_score DESC NULLS LAST,avg_value20 DESC"),engine,params=params)
+        st.dataframe(df,use_container_width=True,hide_index=True); st.download_button('Unduh Daily Trading CSV',df.to_csv(index=False).encode('utf-8-sig'),'daily_trading_phase2_1_1.csv','text/csv')
+    with tabs[2]:
+        cols=base+',swing_signal,swing_entry,swing_stop_loss,swing_tp1'
+        df=pd.read_sql(text(f"SELECT {cols} FROM stock_technical_snapshot WHERE trade_date=:d AND swing_signal<>'—' ORDER BY technical_score DESC NULLS LAST,avg_value20 DESC"),engine,params=params)
+        st.dataframe(df,use_container_width=True,hide_index=True); st.download_button('Unduh Weekly Swing CSV',df.to_csv(index=False).encode('utf-8-sig'),'weekly_swing_phase2_1_1.csv','text/csv')
+    with tabs[3]:
+        st.markdown('**Bobot Technical Score awal**')
+        st.dataframe(pd.DataFrame([{'Komponen':'Tren MA20/50/200','Bobot':'25%'},{'Komponen':'Momentum RSI & MACD','Bobot':'20%'},{'Komponen':'Volume & likuiditas','Bobot':'20%'},{'Komponen':'Breakout & Bollinger Bands','Bobot':'20%'},{'Komponen':'Risiko & ATR','Bobot':'15%'}]),hide_index=True,use_container_width=True)
+        st.markdown('**Kategori kandidat**'); st.write('85–100: STRONG CANDIDATE · 75–84,99: BUY CANDIDATE · 60–74,99: WATCHLIST · di bawah 60: AVOID.')
+        st.markdown('**Definisi Breakout**'); st.write('Breakout reference = high tertinggi dari 20 sesi sebelumnya (tanpa memasukkan candle hari ini). Skor tertinggi diberikan saat close menembus resistance tersebut dan volume_ratio minimal 1,5.')
+        st.markdown('**Rencana berbasis ATR (harga indikatif)**')
+        st.write('Daily: Entry referensi = harga penutupan, Stop Loss = Entry − 1,5 × ATR, TP1 = Entry + 2 × ATR. Weekly Swing: Entry referensi = harga penutupan, Stop Loss = Entry − 2 × ATR, TP1 = Entry + 3 × ATR.')
+        st.warning('Entry adalah harga referensi penutupan, bukan order otomatis atau jaminan eksekusi. Breakout dinilai terhadap high tertinggi 20 sesi sebelumnya. Skor dan parameter ini masih model awal dan wajib diuji historis.')
+    with tabs[4]:
+        from backtest_engine import (ensure_backtest_tables, get_history_coverage,
+            load_ohlcv_history, build_historical_features, persist_historical_features,
+            load_features_for_backtest)
+        from portfolio_engine import (ensure_portfolio_tables, run_portfolio_backtest,
+            save_portfolio_result)
+        ensure_backtest_tables(engine)
+        ensure_portfolio_tables(engine)
+        st.subheader('Phase 2.2.1 — Portfolio Backtesting & Risk Management')
+        st.write('Fitur 2.2.1 menambahkan simulasi portofolio dengan kas, ukuran posisi berbasis risiko, batas posisi bersamaan, pembulatan lot, dan kurva ekuitas harian. Data OHLCV dan snapshot historis lama tidak dihapus.')
+        coverage = get_history_coverage(engine)
+        h = coverage['ohlcv']; f = coverage['features']
+        c1,c2,c3,c4 = st.columns(4)
+        c1.metric('Baris OHLCV', f"{int(h['rows'] or 0):,}")
+        c2.metric('Simbol OHLCV', f"{int(h['symbols'] or 0):,}")
+        c3.metric('Tanggal perdagangan OHLCV', f"{int(h['trading_dates'] or 0):,}")
+        c4.metric('Tanggal fitur historis', f"{int(f['dates'] or 0):,}")
+        st.caption(f"Rentang OHLCV: {h['first_date']} sampai {h['last_date']} | Fitur Phase 2.2.1: {f['rows']:,} baris, {f['scored_rows']:,} baris memiliki skor.")
+
+        if st.button('1. Bangun / Perbarui Snapshot Historis Phase 2.2.1', type='primary'):
+            try:
+                with st.spinner('Membaca OHLCV dan menghitung indikator historis per saham/per tanggal...'):
+                    raw_history = load_ohlcv_history(engine)
+                    historical_features = build_historical_features(raw_history, top_n=150)
+                    stored = persist_historical_features(engine, historical_features)
+                st.success(f"Snapshot historis dibangun: {stored:,} baris fitur; tanggal perdagangan {historical_features['trade_date'].nunique():,}; skor valid {int(historical_features['technical_score'].notna().sum()):,}.")
+            except Exception as exc:
+                st.error(f'Gagal membangun snapshot historis: {exc}')
+
+        st.divider()
+        st.markdown('**2. Konfigurasi backtest**')
+        coverage = get_history_coverage(engine)
+        f = coverage['features']; h = coverage['ohlcv']
+        if not f['rows'] or not f['scored_rows']:
+            st.info('Bangun snapshot historis terlebih dahulu dengan tombol di atas.')
+        else:
+            scored_dates = pd.read_sql(text('SELECT MIN(trade_date) first_scored, MAX(trade_date) last_scored FROM stock_technical_history WHERE technical_score IS NOT NULL'),engine).iloc[0]
+            first_scored, last_scored = scored_dates['first_scored'], scored_dates['last_scored']
+            if pd.isna(first_scored) or pd.isna(last_scored):
+                st.warning('Belum ada rentang tanggal yang memiliki indikator lengkap.')
+            else:
+                left,right = st.columns(2)
+                strategy_label = left.selectbox('Strategi yang diuji', ['Daily Trading','Weekly Swing'])
+                strategy_code = 'DAILY' if strategy_label == 'Daily Trading' else 'WEEKLY'
+                date_range = right.date_input('Rentang tanggal sinyal', value=(first_scored,last_scored), min_value=first_scored, max_value=last_scored)
+                fee1,fee2,slip = st.columns(3)
+                buy_fee = fee1.number_input('Biaya beli (bps)', min_value=0.0, max_value=500.0, value=15.0, step=1.0, help='Nilai awal contoh; sesuaikan dengan tarif broker Anda.')
+                sell_fee = fee2.number_input('Biaya jual (bps)', min_value=0.0, max_value=500.0, value=25.0, step=1.0, help='Nilai awal contoh; sesuaikan dengan tarif broker Anda.')
+                slippage = slip.number_input('Slippage per sisi (bps)', min_value=0.0, max_value=500.0, value=10.0, step=1.0, help='Asumsi simulasi, bukan data slippage aktual.')
+                st.markdown('**Pengaturan modal dan risiko portofolio**')
+                p1,p2,p3 = st.columns(3)
+                initial_capital = p1.number_input('Modal awal (Rp)', min_value=1_000_000, max_value=10_000_000_000, value=50_000_000, step=5_000_000, help='Default Rp50 juta; dapat disesuaikan dengan modal uji.')
+                risk_per_trade = p2.number_input('Risiko maksimum per transaksi (%)', min_value=0.1, max_value=5.0, value=1.0, step=0.1, help='Anggaran risiko berdasarkan jarak entry ke stop; gap dapat menyebabkan kerugian lebih besar.')
+                max_positions = p3.number_input('Maksimum posisi bersamaan', min_value=1, max_value=30, value=5, step=1)
+                p4,p5,p6 = st.columns(3)
+                max_position_pct = p4.number_input('Batas alokasi per posisi (%)', min_value=1.0, max_value=100.0, value=20.0, step=1.0)
+                max_exposure_pct = p5.number_input('Batas total eksposur (%)', min_value=1.0, max_value=100.0, value=100.0, step=5.0)
+                lot_size = p6.number_input('Ukuran lot (saham)', min_value=1, max_value=10000, value=100, step=100, help='Default 100 saham per lot untuk saham BEI.')
+                st.caption('Sinyal diketahui pada penutupan; entry pada OPEN sesi berikutnya. Satu posisi aktif per saham; tidak ada pyramiding. Gap exit diproses pada OPEN sebelum entry baru. Jika SL dan TP tersentuh pada candle yang sama, SL diasumsikan terjadi lebih dahulu. Posisi tersisa dilikuidasi pada harga penutupan data terakhir.')
+                st.warning('Biaya 15/25 bps dan slippage 10 bps adalah asumsi contoh. Ukuran posisi memakai risiko 1% dari ekuitas, batas alokasi 20%, maksimum 5 posisi, eksposur 100%, dan lot 100. Ini simulasi riset; gap, likuiditas, corporate action, survivorship bias, dan benchmark IHSG masih perlu validasi.')
+                if st.button('3. Jalankan Portfolio Backtest — Phase 2.2.1', type='primary'):
+                    if not isinstance(date_range,(tuple,list)) or len(date_range) != 2:
+                        st.error('Pilih tanggal mulai dan tanggal akhir.')
+                    else:
+                        start_dt,end_dt = date_range
+                        try:
+                            with st.spinner('Mensimulasikan kas, entry/exit simultan, ukuran lot, posisi, dan ekuitas harian...'):
+                                all_features = load_features_for_backtest(engine,start_dt,h['last_date'])
+                                result = run_portfolio_backtest(
+                                    all_features, strategy_code, start_dt, end_dt,
+                                    buy_fee_bps=buy_fee, sell_fee_bps=sell_fee, slippage_bps=slippage,
+                                    initial_capital=float(initial_capital), risk_per_trade_pct=float(risk_per_trade),
+                                    max_concurrent_positions=int(max_positions), max_position_pct=float(max_position_pct),
+                                    max_gross_exposure_pct=float(max_exposure_pct), lot_size=int(lot_size),
+                                )
+                                save_portfolio_result(engine,result,start_dt,end_dt,buy_fee,sell_fee,slippage)
+                            st.success(f"Portfolio backtest selesai. Run ID: {result['run_id']} | Trade selesai: {result['trades_count']:,} dari {result['signals_count']:,} sinyal.")
+                            m = result['metrics']
+                            a1,a2,a3,a4 = st.columns(4)
+                            a1.metric('Ekuitas akhir', f"Rp {m['final_equity']:,.0f}")
+                            a2.metric('Total return portofolio', f"{m['total_return_pct']:.2f}%")
+                            a3.metric('Maximum drawdown portofolio', f"{m['max_drawdown_pct']:.2f}%")
+                            a4.metric('Trade selesai', f"{m['trades_completed']:,}")
+                            b1,b2,b3,b4 = st.columns(4)
+                            b1.metric('Win rate net', '—' if m['win_rate_pct'] is None else f"{m['win_rate_pct']:.2f}%")
+                            b2.metric('Rata-rata return/trade net', '—' if m['average_net_return_pct'] is None else f"{m['average_net_return_pct']:.3f}%")
+                            b3.metric('Profit factor', '—' if m['profit_factor'] is None else str(m['profit_factor']))
+                            b4.metric('Eksposur rata-rata', f"{m['avg_gross_exposure_pct']:.1f}%")
+                            st.markdown('**Kurva ekuitas portofolio harian**')
+                            equity_df = pd.DataFrame(result['portfolio_daily'])
+                            if not equity_df.empty:
+                                equity_df['trade_date'] = pd.to_datetime(equity_df['trade_date'])
+                                st.line_chart(equity_df.set_index('trade_date')['equity'])
+                                st.dataframe(equity_df.tail(30),use_container_width=True,hide_index=True)
+                                st.download_button('Unduh kurva ekuitas CSV',equity_df.to_csv(index=False).encode('utf-8-sig'),'phase2_2_1_portfolio_equity.csv','text/csv')
+                            st.markdown('**Alasan exit**')
+                            st.dataframe(pd.DataFrame([{'exit_reason':k,'jumlah':v} for k,v in result['exit_reasons'].items()]),use_container_width=True,hide_index=True)
+                            st.markdown('**Entry yang dilewati karena batas portofolio**')
+                            st.dataframe(pd.DataFrame([{'alasan':k,'jumlah':v} for k,v in m['skipped_entries'].items()]),use_container_width=True,hide_index=True)
+                            trades_df = pd.DataFrame(result['trades'])
+                            if not trades_df.empty:
+                                st.markdown('**Rincian trade portofolio (maksimal 100 baris pertama)**')
+                                st.dataframe(trades_df.head(100),use_container_width=True,hide_index=True)
+                                st.download_button('Unduh detail trade portofolio CSV',trades_df.to_csv(index=False).encode('utf-8-sig'),'phase2_2_1_portfolio_trades.csv','text/csv')
+                            st.caption(f"Konfigurasi: modal Rp{initial_capital:,.0f}; risiko {risk_per_trade:.2f}%/trade; maksimum {max_positions} posisi; lot {lot_size}. Maksimum posisi aktual: {m['max_concurrent_positions_seen']}. Drawdown dihitung dari kurva ekuitas portofolio harian mark-to-market, bukan urutan return transaksi.")
+                        except Exception as exc:
+                            st.error(f'Portfolio backtest gagal dijalankan: {exc}')
+
+        st.divider()
+        st.markdown('**Riwayat backtest tersimpan (run lama SIGNAL_LEVEL tetap dipertahankan)**')
+        runs = pd.read_sql(text("SELECT run_id,strategy,COALESCE(backtest_mode,'SIGNAL_LEVEL') AS backtest_mode,start_date,end_date,signal_count,trade_count,status,completed_at FROM backtest_runs ORDER BY completed_at DESC LIMIT 20"),engine)
+        st.dataframe(runs,use_container_width=True,hide_index=True)
+        if not runs.empty:
+            selected_run = st.selectbox('Buka hasil Run ID', runs['run_id'].tolist(), key='phase22_selected_run')
+            saved = pd.read_sql(text('SELECT metrics_json FROM backtest_runs WHERE run_id=:r'),engine,params={'r':selected_run})
+            if not saved.empty and saved.iloc[0]['metrics_json']:
+                saved_metrics = json.loads(saved.iloc[0]['metrics_json'])
+                st.markdown('**Ringkasan run tersimpan**')
+                q1,q2,q3,q4 = st.columns(4)
+                if saved_metrics.get('backtest_mode') == 'PORTFOLIO':
+                    q1.metric('Total return portofolio', '—' if saved_metrics.get('total_return_pct') is None else f"{saved_metrics['total_return_pct']:.2f}%")
+                    q2.metric('Maximum drawdown', '—' if saved_metrics.get('max_drawdown_pct') is None else f"{saved_metrics['max_drawdown_pct']:.2f}%")
+                    q3.metric('Ekuitas akhir', '—' if saved_metrics.get('final_equity') is None else f"Rp {saved_metrics['final_equity']:,.0f}")
+                    q4.metric('Trade selesai', f"{saved_metrics.get('trades_completed',0):,}")
+                else:
+                    q1.metric('Trade selesai', f"{saved_metrics.get('trades_completed',0):,}")
+                    q2.metric('Win rate net', '—' if saved_metrics.get('win_rate_pct') is None else f"{saved_metrics['win_rate_pct']:.2f}%")
+                    q3.metric('Rata-rata net', '—' if saved_metrics.get('average_net_return_pct') is None else f"{saved_metrics['average_net_return_pct']:.3f}%")
+                    q4.metric('Profit factor', '—' if saved_metrics.get('profit_factor') is None else str(saved_metrics.get('profit_factor')))
+                saved_trades = pd.read_sql(text('SELECT symbol,signal_date,entry_date,entry_price,stop_loss,take_profit,exit_date,exit_price,holding_sessions,exit_reason,gross_return_pct,net_return_pct,shares,entry_notional,allocation_pct FROM backtest_trades WHERE run_id=:r ORDER BY exit_date,symbol'),engine,params={'r':selected_run})
+                if not saved_trades.empty:
+                    st.dataframe(saved_trades.head(100),use_container_width=True,hide_index=True)
+                    st.download_button('Unduh trade run tersimpan CSV',saved_trades.to_csv(index=False).encode('utf-8-sig'),f'{selected_run}_trades.csv','text/csv')
+                saved_curve = pd.read_sql(text('SELECT trade_date,equity,cash,market_value,gross_exposure,positions_count,daily_return_pct,drawdown_pct FROM backtest_portfolio_daily WHERE run_id=:r ORDER BY trade_date'),engine,params={'r':selected_run})
+                if not saved_curve.empty:
+                    st.markdown('**Kurva ekuitas run tersimpan**')
+                    saved_curve['trade_date'] = pd.to_datetime(saved_curve['trade_date'])
+                    st.line_chart(saved_curve.set_index('trade_date')['equity'])
+                    st.download_button('Unduh kurva ekuitas run tersimpan CSV',saved_curve.to_csv(index=False).encode('utf-8-sig'),f'{selected_run}_equity.csv','text/csv')
+        st.info('Keterbatasan riset: OHLC mentah masih dipakai; corporate action adjustment, benchmark IHSG, dan cakupan saham delisting belum tervalidasi penuh. Drawdown portofolio Phase 2.2.1 memakai kurva ekuitas harian mark-to-market, tetapi belum mencakup spread/order-book dan batas likuiditas aktual.')
