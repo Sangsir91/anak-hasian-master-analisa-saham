@@ -1,6 +1,4 @@
 ANAK HASIAN MASTER ANALISA SAHAM
-Build: Phase 2.3.3.6
-Feature: One-click full-universe EOD update (all active registry symbols)
-Internal processing: sequential groups of 25, one retry for provider/network errors
-Post-collection: automatic technical snapshot, Daily/Weekly signals, Dynamic Top 150 refresh
+Build: Phase 2.4.0 CLOUD BACKGROUND EOD WORKER
+Features: persistent PostgreSQL queue, cloud worker, per-symbol progress, bounded retry, stale-job recovery, post-EOD technical refresh
 Provider: Yahoo Finance EOD (not official IDX feed)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -187,6 +188,22 @@ DDL = [
     "CREATE INDEX IF NOT EXISTS ix_stock_master_sector ON stock_master_registry(sector)",
     "CREATE INDEX IF NOT EXISTS ix_stock_eod_date ON stock_eod_history(trade_date)",
     "CREATE INDEX IF NOT EXISTS ix_stock_eod_symbol_date ON stock_eod_history(symbol,trade_date DESC)",
+    """CREATE TABLE IF NOT EXISTS eod_scan_jobs (
+      job_id TEXT PRIMARY KEY, status TEXT NOT NULL DEFAULT 'QUEUED',
+      period TEXT NOT NULL DEFAULT '1mo', total_symbols INTEGER NOT NULL DEFAULT 0,
+      completed_symbols INTEGER NOT NULL DEFAULT 0, success_count INTEGER NOT NULL DEFAULT 0,
+      no_data_count INTEGER NOT NULL DEFAULT 0, error_count INTEGER NOT NULL DEFAULT 0,
+      rows_received BIGINT NOT NULL DEFAULT 0, rows_upserted BIGINT NOT NULL DEFAULT 0,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), started_at TIMESTAMPTZ,
+      finished_at TIMESTAMPTZ, heartbeat_at TIMESTAMPTZ, message TEXT)""",
+    """CREATE TABLE IF NOT EXISTS eod_scan_job_items (
+      id BIGSERIAL PRIMARY KEY, job_id TEXT NOT NULL REFERENCES eod_scan_jobs(job_id) ON DELETE CASCADE,
+      symbol TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'PENDING', attempts INTEGER NOT NULL DEFAULT 0,
+      rows_received INTEGER NOT NULL DEFAULT 0, rows_upserted INTEGER NOT NULL DEFAULT 0,
+      latest_trade_date DATE, message TEXT, started_at TIMESTAMPTZ, finished_at TIMESTAMPTZ,
+      UNIQUE(job_id,symbol))""",
+    "CREATE INDEX IF NOT EXISTS ix_eod_scan_jobs_status ON eod_scan_jobs(status,created_at)",
+    "CREATE INDEX IF NOT EXISTS ix_eod_scan_items_job_status ON eod_scan_job_items(job_id,status,id)",
 ]
 try:
     with engine.begin() as conn:
@@ -854,146 +871,56 @@ def render_eod_collection() -> None:
         use_container_width=True,
         disabled=not confirm,
     ):
-        run_id = datetime.now(timezone.utc).strftime("EODFULL%Y%m%dT%H%M%SZ")
-        started_run = datetime.now(timezone.utc)
-        progress = st.progress(0.0, text="Menyiapkan pengumpulan EOD seluruh saham...")
-        status_box = st.empty()
-        output = []
-        total_received = 0
-        total_upserted = 0
-        success_count = no_data_count = error_count = 0
-
-        # One UI click; bounded internal groups keep progress visible and avoid
-        # requiring the user to manage registry offsets manually.
-        internal_group_size = 25
-        for group_start in range(0, len(symbols), internal_group_size):
-            group = symbols[group_start:group_start + internal_group_size]
-            for symbol in group:
-                symbol_started = datetime.now(timezone.utc)
-                state = "ERROR"
-                received = upserted = 0
-                latest = None
-                message = ""
-                # Retry transient provider/network errors once.
-                for attempt in range(2):
-                    try:
-                        raw = yf.download(
-                            symbol + ".JK",
-                            period=period,
-                            interval="1d",
-                            auto_adjust=False,
-                            actions=True,
-                            progress=False,
-                            threads=False,
-                            timeout=20,
-                        )
-                        bars = normalize_history(raw, symbol)
-                        if bars.empty:
-                            state = "NO_DATA"
-                            message = "Provider tidak mengembalikan baris; bukan bukti delisting."
-                        else:
-                            received = len(bars)
-                            upserted = save_bars(bars, "YF_EOD")
-                            latest = max(bars.trade_date)
-                            state = "SUCCESS"
-                            message = "UPSERT completed"
-                        break
-                    except Exception as exc:
-                        message = str(exc)[:1000]
-                        state = "ERROR"
-                        if attempt == 0:
-                            time.sleep(1.0)
-
-                try:
-                    if state == "SUCCESS":
-                        stored_count = int(
-                            read_sql(
-                                "SELECT COUNT(*) n FROM stock_eod_history WHERE symbol=:s",
-                                {"s": symbol},
-                            ).iloc[0]["n"]
-                        )
-                        status_update(symbol, state, message, stored_count, latest)
-                    elif state == "NO_DATA":
-                        status_update(symbol, state, message)
-                    else:
-                        status_update(symbol, "ERROR", message)
-                except Exception as status_exc:
-                    if state != "ERROR":
-                        message = f"{message}; status update: {str(status_exc)[:300]}"
-                        state = "ERROR"
-
-                try:
-                    with engine.begin() as conn:
-                        conn.execute(
-                            text(
-                                "INSERT INTO data_collection_log"
-                                "(run_id,symbol,started_at,finished_at,status,rows_received,rows_upserted,message) "
-                                "VALUES(:r,:s,:st,NOW(),:status,:received,:upserted,:m)"
-                            ),
-                            {
-                                "r": run_id,
-                                "s": symbol,
-                                "st": symbol_started,
-                                "status": state,
-                                "received": received,
-                                "upserted": upserted,
-                                "m": message,
-                            },
-                        )
-                except Exception as log_exc:
-                    # Preserve the main collection result while making the log failure visible.
-                    message = f"{message}; log error: {str(log_exc)[:300]}"
-
-                total_received += received
-                total_upserted += upserted
-                success_count += int(state == "SUCCESS")
-                no_data_count += int(state == "NO_DATA")
-                error_count += int(state == "ERROR")
-                output.append(
-                    {
-                        "symbol": symbol,
-                        "status": state,
-                        "rows_received": received,
-                        "rows_upserted": upserted,
-                        "latest_trade_date": latest,
-                        "message": message,
-                    }
-                )
-                done = len(output)
-                progress.progress(
-                    done / len(symbols),
-                    text=f"Memproses {done:,}/{len(symbols):,} saham — SUCCESS {success_count:,}, NO_DATA {no_data_count:,}, ERROR {error_count:,}",
-                )
-                if done % 10 == 0 or done == len(symbols):
-                    status_box.info(
-                        f"Proses berjalan: {done:,}/{len(symbols):,} saham. "
-                        f"Baris diterima {total_received:,}; diperbarui {total_upserted:,}."
-                    )
-                time.sleep(0.15)
-
-        out = pd.DataFrame(output)
-        st.session_state["mas_last_eod_run"] = run_id
-        st.success(
-            f"Pengumpulan EOD selesai. Run ID: {run_id} | Saham: {len(out):,} | "
-            f"SUCCESS: {success_count:,} | NO_DATA: {no_data_count:,} | ERROR: {error_count:,} | "
-            f"Baris diterima: {total_received:,} | Baris di-upsert: {total_upserted:,}."
+        active = safe_read(
+            "SELECT job_id FROM eod_scan_jobs WHERE status IN ('QUEUED','RUNNING') ORDER BY created_at DESC LIMIT 1"
         )
-        st.dataframe(out, use_container_width=True, hide_index=True)
-        dataframe_download(out, f"{run_id}_eod_full.csv", "Unduh hasil pengumpulan EOD")
+        if not active.empty:
+            st.warning(f"Masih ada pekerjaan EOD aktif: {active.iloc[0]['job_id']}. Pantau progresnya; jangan membuat scan kedua.")
+        else:
+            job_id = "EOD-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "-" + uuid.uuid4().hex[:6]
+            try:
+                with engine.begin() as conn:
+                    conn.execute(
+                        text("""INSERT INTO eod_scan_jobs(job_id,status,period,total_symbols,message)
+                        VALUES(:j,'QUEUED',:p,:n,'Queued from Streamlit dashboard')"""),
+                        {"j": job_id, "p": period, "n": len(symbols)},
+                    )
+                    conn.execute(
+                        text("""INSERT INTO eod_scan_job_items(job_id,symbol,status)
+                        VALUES(:j,:s,'PENDING') ON CONFLICT(job_id,symbol) DO NOTHING"""),
+                        [{"j": job_id, "s": sym} for sym in symbols],
+                    )
+                st.success(f"Perintah scan diterima cloud. Job ID: {job_id}. Bapak boleh menutup browser atau membuat laptop Sleep setelah worker mengambil pekerjaan.")
+            except Exception as exc:
+                st.error(f"Gagal memasukkan pekerjaan ke antrean cloud: {str(exc)[:700]}")
 
-        # Refresh all technical snapshots and the dynamic Top 150 after EOD collection.
-        try:
-            with st.spinner("Memperbarui analisis teknikal, Daily, Weekly, dan Dynamic Top 150..."):
-                snapshot_count, universe_count = refresh_phase2(engine)
-            st.success(
-                f"Analisis selesai diperbarui: {snapshot_count:,} snapshot teknikal "
-                f"dan {universe_count:,} saham Dynamic Top 150."
-            )
-        except Exception as exc:
-            st.error(
-                "Pengumpulan EOD selesai, tetapi pembaruan analisis gagal. "
-                f"Data EOD tetap tersimpan. Detail: {str(exc)[:1000]}"
-            )
+    st.markdown('<div class="mas-section">Cloud EOD Job Monitor</div>', unsafe_allow_html=True)
+    jobs = safe_read(
+        """SELECT job_id,status,period,total_symbols,completed_symbols,success_count,no_data_count,error_count,
+        rows_received,rows_upserted,created_at,started_at,finished_at,message
+        FROM eod_scan_jobs ORDER BY created_at DESC LIMIT 10"""
+    )
+    if not jobs.empty:
+        latest_job = jobs.iloc[0]
+        total = int(latest_job.total_symbols or 0)
+        done = int(latest_job.completed_symbols or 0)
+        ratio = (done / total) if total else 0
+        st.progress(min(max(ratio, 0.0), 1.0), text=f"Progres pekerjaan terbaru: {done:,}/{total:,} simbol")
+        c1,c2,c3,c4 = st.columns(4)
+        c1.metric("Status", str(latest_job.status))
+        c2.metric("SUCCESS", fmt_int(latest_job.success_count))
+        c3.metric("NO_DATA", fmt_int(latest_job.no_data_count))
+        c4.metric("ERROR", fmt_int(latest_job.error_count))
+        st.dataframe(jobs, use_container_width=True, hide_index=True)
+        chosen = st.selectbox("Detail pekerjaan", jobs.job_id.tolist(), key="cloud_eod_job_detail")
+        detail = safe_read(
+            """SELECT symbol,status,attempts,rows_received,rows_upserted,latest_trade_date,message,started_at,finished_at
+            FROM eod_scan_job_items WHERE job_id=:j ORDER BY symbol""", {"j": chosen}
+        )
+        if not detail.empty:
+            st.dataframe(detail, use_container_width=True, hide_index=True)
+    else:
+        st.info("Belum ada pekerjaan cloud. Worker harus aktif agar antrean yang dibuat dapat diproses.")
 
     recent = safe_read(
         "SELECT run_id,MIN(started_at) started_at,MAX(finished_at) finished_at,"
