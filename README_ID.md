@@ -32,3 +32,18 @@ Jangan commit `.streamlit/secrets.toml`, connection string, `.env`, atau backup 
 ```bash
 python -m pytest tests -q
 ```
+
+
+## Phase 2.3.3.6 — One-click EOD update
+
+Halaman EOD Data Collection kini menyediakan satu tombol untuk memproses seluruh
+registry aktif. Pengguna tidak lagi mengatur ukuran batch atau urutan registry.
+Aplikasi membagi pekerjaan menjadi kelompok internal, mencatat status setiap
+simbol, mencoba ulang satu kali untuk error sementara, lalu menjalankan
+`refresh_phase2(engine)` untuk memperbarui snapshot teknikal dan Dynamic Top 150.
+Daily dan Weekly Screener membaca snapshot yang telah diperbarui.
+
+Catatan: fitur ini adalah pembaruan manual satu klik. Penjadwalan AUTO EOD
+melalui workflow terjadwal merupakan komponen deployment terpisah dan belum
+diaktifkan oleh perubahan ini. Provider harga tetap Yahoo Finance, bukan feed
+resmi BEI.

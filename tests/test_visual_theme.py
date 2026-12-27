@@ -44,4 +44,4 @@ def test_application_brand_identity_is_consistent():
     assert 'page_title="ANAK HASIAN MASTER ANALISA SAHAM | Professional Equity Research"' in src
     assert '<div class="mas-brand">ANAK HASIAN</div>' in src
     assert '<div class="mas-brand mas-brand-main">MASTER ANALISA SAHAM</div>' in src
-    assert 'BUILD 2.3.3.4' in src
+    assert 'BUILD 2.3.3.6' in src

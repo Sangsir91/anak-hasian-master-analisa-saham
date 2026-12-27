@@ -13,13 +13,13 @@ import streamlit.components.v1 as components
 import yfinance as yf
 from sqlalchemy import create_engine, text
 
-from phase2_engine import render_phase2
+from phase2_engine import render_phase2, refresh_phase2
 from data_ops_utils import select_registry_batch, sector_breakdown, filter_sector_frame, clean_optional_text
 from tradingview_chart import build_tradingview_embed_html, normalize_idx_symbol
 from cloud_config import resolve_database_url
 
 # -----------------------------------------------------------------------------
-# ANAK HASIAN MASTER ANALISA SAHAM — Phase 2.3.3.4 Brand Identity Update
+# ANAK HASIAN MASTER ANALISA SAHAM — Phase 2.3.3.6 One-Click EOD Update
 # UI refresh only. Analysis, snapshot and portfolio engines remain unchanged.
 # -----------------------------------------------------------------------------
 st.set_page_config(
@@ -819,49 +819,194 @@ def render_historical_data() -> None:
 
 
 def render_eod_collection() -> None:
-    page_header("DATA CENTER", "EOD Data Collection", "Pengumpulan data harian bertahap. Provider saat ini Yahoo Finance, bukan feed resmi BEI.")
-    registry=read_sql("SELECT symbol FROM stock_master_registry WHERE COALESCE(registry_status,'ACTIVE')='ACTIVE' ORDER BY symbol")
+    page_header(
+        "DATA CENTER",
+        "EOD Data Collection",
+        "Perbarui seluruh saham aktif dengan satu klik. Sistem memproses saham bertahap di belakang layar. Provider: Yahoo Finance, bukan feed resmi BEI.",
+    )
+    registry = read_sql(
+        "SELECT symbol FROM stock_master_registry "
+        "WHERE COALESCE(registry_status,'ACTIVE')='ACTIVE' ORDER BY symbol"
+    )
     if registry.empty:
-        st.warning("Master Universe kosong. Lengkapi registry terlebih dahulu."); return
-    a,b=st.columns(2); a.metric("Active Registry",fmt_int(len(registry))); period=b.selectbox("Periode unduhan",["5d","1mo","3mo","1y","2y"],index=1)
-    x,y=st.columns(2)
-    batch_size=x.number_input("Jumlah saham per batch",min_value=1,max_value=max(1,len(registry)),value=min(20,len(registry)),step=10)
-    start_position=y.number_input("Mulai dari urutan registry (1-based)",min_value=1,max_value=max(1,len(registry)),value=1,step=10)
-    symbols, batch_start, batch_end = select_registry_batch(registry.symbol.tolist(), int(start_position), int(batch_size))
-    st.info(f"Batch ini memproses urutan {batch_start}–{batch_end} dari {len(registry):,} simbol ({len(symbols):,} saham). Untuk batch berikutnya, mulai dari urutan {batch_end+1}. NO_DATA tidak dihapus dari registry.")
-    if st.button("Mulai pengumpulan EOD — Batch",type="primary"):
-        run=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"); progress=st.progress(0); output=[]; total_received=total_upserted=0
-        for i,symbol in enumerate(symbols,1):
-            started=datetime.now(timezone.utc)
-            try:
-                raw=yf.download(symbol+".JK",period=period,interval="1d",auto_adjust=False,actions=True,progress=False,threads=False,timeout=25)
-                bars=normalize_history(raw,symbol)
-                if bars.empty:
-                    state="NO_DATA"; received=upserted=0; latest=None; msg="Provider tidak mengembalikan baris; bukan bukti delisting."
-                else:
-                    received=len(bars); upserted=save_bars(bars,"YF_EOD"); latest=max(bars.trade_date); state="SUCCESS"; msg="UPSERT completed"
-                stored_count=int(read_sql("SELECT COUNT(*) n FROM stock_eod_history WHERE symbol=:s",{"s":symbol}).iloc[0]["n"])
-                status_update(symbol,state,msg,stored_count,latest if not bars.empty else None)
-                total_received+=received; total_upserted+=upserted
-                output.append({"symbol":symbol,"status":state,"rows_received":received,"rows_upserted":upserted,"latest_trade_date":latest,"message":msg})
-                with engine.begin() as conn:
-                    conn.execute(text("INSERT INTO data_collection_log(run_id,symbol,started_at,finished_at,status,rows_received,rows_upserted,message) VALUES(:r,:s,:st,NOW(),:status,:received,:upserted,:m)"),{"r":run,"s":symbol,"st":started,"status":state,"received":received,"upserted":upserted,"m":msg})
-            except Exception as exc:
-                msg=str(exc)[:1000]; state="ERROR"; output.append({"symbol":symbol,"status":state,"rows_received":0,"rows_upserted":0,"latest_trade_date":None,"message":msg})
-                try: status_update(symbol,"ERROR",msg)
-                except Exception: pass
-                with engine.begin() as conn:
-                    conn.execute(text("INSERT INTO data_collection_log(run_id,symbol,started_at,finished_at,status,rows_received,rows_upserted,message) VALUES(:r,:s,:st,NOW(),'ERROR',0,0,:m)"),{"r":run,"s":symbol,"st":started,"m":msg})
-            progress.progress(i/len(symbols)); time.sleep(.35)
-        out=pd.DataFrame(output); counts=out.status.value_counts().to_dict() if not out.empty else {}
-        st.success(f"Batch selesai. Run ID: {run} | Simbol: {len(out):,} | SUCCESS: {counts.get('SUCCESS',0):,} | NO_DATA: {counts.get('NO_DATA',0):,} | ERROR: {counts.get('ERROR',0):,} | Baris diterima: {total_received:,} | Baris di-upsert: {total_upserted:,}.")
-        st.dataframe(out,use_container_width=True,hide_index=True)
-        dataframe_download(out,f"{run}_eod_batch.csv","Unduh hasil batch CSV")
-        st.session_state["mas_last_eod_run"] = run
-    recent=safe_read("SELECT run_id,MIN(started_at) started_at,MAX(finished_at) finished_at,COUNT(*) symbols,COUNT(*) FILTER (WHERE status='SUCCESS') success,COUNT(*) FILTER (WHERE status='NO_DATA') no_data,COUNT(*) FILTER (WHERE status='ERROR') errors,COALESCE(SUM(rows_received),0) rows_received,COALESCE(SUM(rows_upserted),0) rows_upserted FROM data_collection_log GROUP BY run_id ORDER BY MAX(finished_at) DESC LIMIT 10")
-    if not recent.empty:
-        st.markdown('<div class="mas-section">Recent EOD Runs</div>',unsafe_allow_html=True); st.dataframe(recent,use_container_width=True,hide_index=True)
+        st.warning("Master Universe kosong. Lengkapi registry terlebih dahulu.")
+        return
 
+    symbols = registry["symbol"].dropna().astype(str).str.strip().unique().tolist()
+    col1, col2 = st.columns(2)
+    col1.metric("Active Registry", fmt_int(len(symbols)))
+    period = col2.selectbox("Periode unduhan", ["5d", "1mo", "3mo", "1y", "2y"], index=1)
+
+    st.markdown(
+        '<div class="mas-note"><b>Mode satu klik:</b> tombol di bawah memproses seluruh '
+        f'{len(symbols):,} saham aktif secara otomatis. Pembagian batch hanya dilakukan '
+        'di belakang layar; Bapak tidak perlu mengubah nomor urutan atau menekan tombol berulang kali.'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+    st.write("")
+    confirm = st.checkbox(
+        f"Saya memahami bahwa proses akan memperbarui data EOD untuk seluruh {len(symbols):,} saham aktif."
+    )
+    if st.button(
+        f"UPDATE & SCAN SELURUH {len(symbols):,} SAHAM",
+        type="primary",
+        use_container_width=True,
+        disabled=not confirm,
+    ):
+        run_id = datetime.now(timezone.utc).strftime("EODFULL%Y%m%dT%H%M%SZ")
+        started_run = datetime.now(timezone.utc)
+        progress = st.progress(0.0, text="Menyiapkan pengumpulan EOD seluruh saham...")
+        status_box = st.empty()
+        output = []
+        total_received = 0
+        total_upserted = 0
+        success_count = no_data_count = error_count = 0
+
+        # One UI click; bounded internal groups keep progress visible and avoid
+        # requiring the user to manage registry offsets manually.
+        internal_group_size = 25
+        for group_start in range(0, len(symbols), internal_group_size):
+            group = symbols[group_start:group_start + internal_group_size]
+            for symbol in group:
+                symbol_started = datetime.now(timezone.utc)
+                state = "ERROR"
+                received = upserted = 0
+                latest = None
+                message = ""
+                # Retry transient provider/network errors once.
+                for attempt in range(2):
+                    try:
+                        raw = yf.download(
+                            symbol + ".JK",
+                            period=period,
+                            interval="1d",
+                            auto_adjust=False,
+                            actions=True,
+                            progress=False,
+                            threads=False,
+                            timeout=20,
+                        )
+                        bars = normalize_history(raw, symbol)
+                        if bars.empty:
+                            state = "NO_DATA"
+                            message = "Provider tidak mengembalikan baris; bukan bukti delisting."
+                        else:
+                            received = len(bars)
+                            upserted = save_bars(bars, "YF_EOD")
+                            latest = max(bars.trade_date)
+                            state = "SUCCESS"
+                            message = "UPSERT completed"
+                        break
+                    except Exception as exc:
+                        message = str(exc)[:1000]
+                        state = "ERROR"
+                        if attempt == 0:
+                            time.sleep(1.0)
+
+                try:
+                    if state == "SUCCESS":
+                        stored_count = int(
+                            read_sql(
+                                "SELECT COUNT(*) n FROM stock_eod_history WHERE symbol=:s",
+                                {"s": symbol},
+                            ).iloc[0]["n"]
+                        )
+                        status_update(symbol, state, message, stored_count, latest)
+                    elif state == "NO_DATA":
+                        status_update(symbol, state, message)
+                    else:
+                        status_update(symbol, "ERROR", message)
+                except Exception as status_exc:
+                    if state != "ERROR":
+                        message = f"{message}; status update: {str(status_exc)[:300]}"
+                        state = "ERROR"
+
+                try:
+                    with engine.begin() as conn:
+                        conn.execute(
+                            text(
+                                "INSERT INTO data_collection_log"
+                                "(run_id,symbol,started_at,finished_at,status,rows_received,rows_upserted,message) "
+                                "VALUES(:r,:s,:st,NOW(),:status,:received,:upserted,:m)"
+                            ),
+                            {
+                                "r": run_id,
+                                "s": symbol,
+                                "st": symbol_started,
+                                "status": state,
+                                "received": received,
+                                "upserted": upserted,
+                                "m": message,
+                            },
+                        )
+                except Exception as log_exc:
+                    # Preserve the main collection result while making the log failure visible.
+                    message = f"{message}; log error: {str(log_exc)[:300]}"
+
+                total_received += received
+                total_upserted += upserted
+                success_count += int(state == "SUCCESS")
+                no_data_count += int(state == "NO_DATA")
+                error_count += int(state == "ERROR")
+                output.append(
+                    {
+                        "symbol": symbol,
+                        "status": state,
+                        "rows_received": received,
+                        "rows_upserted": upserted,
+                        "latest_trade_date": latest,
+                        "message": message,
+                    }
+                )
+                done = len(output)
+                progress.progress(
+                    done / len(symbols),
+                    text=f"Memproses {done:,}/{len(symbols):,} saham — SUCCESS {success_count:,}, NO_DATA {no_data_count:,}, ERROR {error_count:,}",
+                )
+                if done % 10 == 0 or done == len(symbols):
+                    status_box.info(
+                        f"Proses berjalan: {done:,}/{len(symbols):,} saham. "
+                        f"Baris diterima {total_received:,}; diperbarui {total_upserted:,}."
+                    )
+                time.sleep(0.15)
+
+        out = pd.DataFrame(output)
+        st.session_state["mas_last_eod_run"] = run_id
+        st.success(
+            f"Pengumpulan EOD selesai. Run ID: {run_id} | Saham: {len(out):,} | "
+            f"SUCCESS: {success_count:,} | NO_DATA: {no_data_count:,} | ERROR: {error_count:,} | "
+            f"Baris diterima: {total_received:,} | Baris di-upsert: {total_upserted:,}."
+        )
+        st.dataframe(out, use_container_width=True, hide_index=True)
+        dataframe_download(out, f"{run_id}_eod_full.csv", "Unduh hasil pengumpulan EOD")
+
+        # Refresh all technical snapshots and the dynamic Top 150 after EOD collection.
+        try:
+            with st.spinner("Memperbarui analisis teknikal, Daily, Weekly, dan Dynamic Top 150..."):
+                snapshot_count, universe_count = refresh_phase2(engine)
+            st.success(
+                f"Analisis selesai diperbarui: {snapshot_count:,} snapshot teknikal "
+                f"dan {universe_count:,} saham Dynamic Top 150."
+            )
+        except Exception as exc:
+            st.error(
+                "Pengumpulan EOD selesai, tetapi pembaruan analisis gagal. "
+                f"Data EOD tetap tersimpan. Detail: {str(exc)[:1000]}"
+            )
+
+    recent = safe_read(
+        "SELECT run_id,MIN(started_at) started_at,MAX(finished_at) finished_at,"
+        "COUNT(*) symbols,COUNT(*) FILTER (WHERE status='SUCCESS') success,"
+        "COUNT(*) FILTER (WHERE status='NO_DATA') no_data,"
+        "COUNT(*) FILTER (WHERE status='ERROR') errors,"
+        "COALESCE(SUM(rows_received),0) rows_received,"
+        "COALESCE(SUM(rows_upserted),0) rows_upserted "
+        "FROM data_collection_log GROUP BY run_id ORDER BY MAX(finished_at) DESC LIMIT 10"
+    )
+    if not recent.empty:
+        st.markdown('<div class="mas-section">Recent EOD Runs</div>', unsafe_allow_html=True)
+        st.dataframe(recent, use_container_width=True, hide_index=True)
 
 
 def render_data_logs() -> None:
@@ -889,7 +1034,7 @@ def render_data_logs() -> None:
 # -----------------------------------------------------------------------------
 # Navigation
 # -----------------------------------------------------------------------------
-st.sidebar.markdown('<div class="mas-brand">ANAK HASIAN</div><div class="mas-brand mas-brand-main">MASTER ANALISA SAHAM</div><div class="mas-subbrand">PROFESSIONAL EQUITY RESEARCH · BUILD 2.3.3.4</div>',unsafe_allow_html=True)
+st.sidebar.markdown('<div class="mas-brand">ANAK HASIAN</div><div class="mas-brand mas-brand-main">MASTER ANALISA SAHAM</div><div class="mas-subbrand">PROFESSIONAL EQUITY RESEARCH · BUILD 2.3.3.6</div>',unsafe_allow_html=True)
 st.sidebar.markdown("---")
 st.sidebar.markdown("**RESEARCH WORKSPACE**")
 workspace=["Executive Dashboard","Stock Screener — Daily","Stock Screener — Weekly","Single Stock Research","Strategy Lab","Portfolio Backtest Monitor","Data Center"]

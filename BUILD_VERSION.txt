@@ -1,10 +1,6 @@
 ANAK HASIAN MASTER ANALISA SAHAM
-Build: Phase 2.3.3.5 Cloud Deployment Preparation
-Base: Phase 2.3.3.4 Brand Identity Update.
-Cloud configuration: DATABASE_URL resolved from environment or Streamlit st.secrets; plain postgres URLs normalized for psycopg v3.
-Cloud migration: Added safe pg_dump / pg_restore helper for full database export and restore to an empty PostgreSQL cloud database; no destructive restore to non-empty target.
-Repository safety: Added .gitignore for secrets, environment files and database backups; added Streamlit secrets example.
-Product features retained: Professional dashboard, Daily/Weekly Screeners, Sector Explorer, TradingView Advanced Chart (BB, Volume, RSI, MACD), Strategy Lab, Portfolio Backtest Monitor and Data Center.
-Data source: Yahoo Finance EOD unless otherwise stated; not an official BEI feed.
-Database: existing PostgreSQL schema; no OHLCV, snapshot, trade or portfolio history deletion.
-Automated tests: 39 passed (34 previous regressions plus 5 cloud URL configuration tests).
+Build: Phase 2.3.3.6
+Feature: One-click full-universe EOD update (all active registry symbols)
+Internal processing: sequential groups of 25, one retry for provider/network errors
+Post-collection: automatic technical snapshot, Daily/Weekly signals, Dynamic Top 150 refresh
+Provider: Yahoo Finance EOD (not official IDX feed)
