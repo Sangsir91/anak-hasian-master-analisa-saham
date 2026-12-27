@@ -170,20 +170,49 @@ def run_job(engine,job):
     else:
         print(f"[{jid}] Completed with errors. Analysis refresh skipped; retry is required.")
 
-def main():
-    db=resolve_database_url(environ=os.environ)
-    if not db: raise RuntimeError("DATABASE_URL environment variable is required")
-    engine=create_engine(db,pool_pre_ping=True,pool_recycle=1800)
+def main(once=False):
+    db = resolve_database_url(environ=os.environ)
+    if not db:
+        raise RuntimeError("DATABASE_URL environment variable is required")
+
+    engine = create_engine(db, pool_pre_ping=True, pool_recycle=1800)
     ensure_schema(engine)
-    print("ANAK HASIAN EOD worker started; polling PostgreSQL queue.")
+
+    print("ANAK HASIAN EOD worker started.")
+
+    if once:
+        recover_stale(engine)
+        job = claim_job(engine)
+
+        if job:
+            print(f"[{job['job_id']}] Processing queued EOD job.")
+            run_job(engine, job)
+            print(f"[{job['job_id']}] Worker finished.")
+        else:
+            print("No queued EOD job found.")
+
+        return
+
     while True:
         try:
             recover_stale(engine)
-            job=claim_job(engine)
-            if job: run_job(engine,job)
-            else: time.sleep(POLL_SECONDS)
+            job = claim_job(engine)
+
+            if job:
+                run_job(engine, job)
+            else:
+                time.sleep(POLL_SECONDS)
+
         except Exception:
             traceback.print_exc()
             time.sleep(POLL_SECONDS)
 
-if __name__=="__main__": main()
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--once", action="store_true")
+    args = parser.parse_args()
+
+    main(once=args.once)
