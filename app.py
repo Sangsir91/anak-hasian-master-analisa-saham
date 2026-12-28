@@ -15,7 +15,7 @@ import streamlit.components.v1 as components
 import yfinance as yf
 from sqlalchemy import create_engine, text
 
-from phase2_engine import render_phase2, refresh_phase2
+from phase2_engine import ensure_phase2_tables, render_phase2, refresh_phase2
 from data_ops_utils import select_registry_batch, sector_breakdown, filter_sector_frame, clean_optional_text
 from tradingview_chart import build_tradingview_embed_html, normalize_idx_symbol
 from cloud_config import resolve_database_url
