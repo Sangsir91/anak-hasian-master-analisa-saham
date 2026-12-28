@@ -80,27 +80,90 @@ def _score_row(c,m20,m50,m200,r,macd,signal,bb_up,bb_mid,bb_low,atr,volr,avgval,
     label='STRONG CANDIDATE' if score>=85 else 'BUY CANDIDATE' if score>=75 else 'WATCHLIST' if score>=60 else 'AVOID'
     return score,parts,label
 
-def _support_resistance(high: pd.Series, low: pd.Series, close_value: float, lookback: int = 120):
-    """Return nearest confirmed pivot zones around the latest close.
+def _support_resistance(high: pd.Series, low: pd.Series, close_value: float,
+                        lookback: int = 120, atr_value: float | None = None):
+    """Return nearest support/resistance levels using confirmed pivots first.
 
-    A pivot is confirmed only after two subsequent sessions, avoiding use of
-    an unconfirmed current-bar extreme. Levels are based on raw OHLC prices.
+    Fallback order:
+      1) confirmed 5-bar swing pivots (two bars on each side),
+      2) recent 20/60/120-session extrema from completed history,
+      3) ATR-projected reference zones when one side has no historical level.
+
+    ATR fallback is a volatility reference, not a confirmed historical price zone.
     """
     h = pd.to_numeric(high, errors="coerce").reset_index(drop=True)
     l = pd.to_numeric(low, errors="coerce").reset_index(drop=True)
-    if len(h) < 7 or pd.isna(close_value):
+    try:
+        close_value = float(close_value)
+    except (TypeError, ValueError):
         return (None, None, None, None)
-    # At index t, compare the candidate from t-2 against a five-session window
-    # ending at t; therefore the pivot has two right-hand confirmation bars.
+    if len(h) < 7 or pd.isna(close_value) or close_value <= 0:
+        return (None, None, None, None)
+
+    start = max(0, len(h) - int(lookback))
+    # Confirmed five-session pivots; the candidate is two bars behind the
+    # current observation, so the two right-side bars are already complete.
     pivot_high = h.shift(2).where(h.shift(2).eq(h.rolling(5, min_periods=5).max()))
     pivot_low = l.shift(2).where(l.shift(2).eq(l.rolling(5, min_periods=5).min()))
-    start = max(0, len(h) - lookback)
-    lows = sorted({round(float(v), 4) for v in pivot_low.iloc[start:].dropna() if float(v) < float(close_value)}, reverse=True)
-    highs = sorted({round(float(v), 4) for v in pivot_high.iloc[start:].dropna() if float(v) > float(close_value)})
-    return (lows[0] if len(lows) > 0 else None,
-            lows[1] if len(lows) > 1 else None,
-            highs[0] if len(highs) > 0 else None,
-            highs[1] if len(highs) > 1 else None)
+
+    support_candidates = [float(v) for v in pivot_low.iloc[start:].dropna()
+                          if 0 < float(v) < close_value]
+    resistance_candidates = [float(v) for v in pivot_high.iloc[start:].dropna()
+                              if float(v) > close_value]
+
+    # Secondary source: recent completed-window extrema. Exclude the latest
+    # candle so an intraday/current-bar extreme cannot become its own level.
+    hist_h = h.iloc[start:-1] if len(h) > 1 else h.iloc[0:0]
+    hist_l = l.iloc[start:-1] if len(l) > 1 else l.iloc[0:0]
+    for window in (20, 60, 120):
+        hh = hist_h.tail(window).max() if not hist_h.empty else float("nan")
+        ll = hist_l.tail(window).min() if not hist_l.empty else float("nan")
+        if pd.notna(ll) and 0 < float(ll) < close_value:
+            support_candidates.append(float(ll))
+        if pd.notna(hh) and float(hh) > close_value:
+            resistance_candidates.append(float(hh))
+
+    def nearest_distinct(values, reverse=False):
+        # Collapse nearly identical levels (within 0.15%) to avoid duplicate
+        # S1/S2 or R1/R2 cards for the same price zone.
+        ordered = sorted(values, reverse=reverse)
+        chosen = []
+        for value in ordered:
+            if all(abs(value - prior) / max(abs(prior), 1e-9) > 0.0015 for prior in chosen):
+                chosen.append(round(value, 4))
+            if len(chosen) == 2:
+                break
+        return chosen
+
+    supports = nearest_distinct(support_candidates, reverse=True)
+    resistances = nearest_distinct(resistance_candidates)
+
+    # Last-resort volatility references. These are explicitly described in
+    # the UI as ATR-derived estimates, not observed swing pivots.
+    try:
+        atr = float(atr_value) if atr_value is not None and pd.notna(atr_value) else None
+    except (TypeError, ValueError):
+        atr = None
+    if atr is not None and atr > 0:
+        if len(supports) < 2:
+            for multiple in (1.0, 2.0):
+                candidate = round(close_value - multiple * atr, 4)
+                if candidate > 0 and all(abs(candidate - x) / x > 0.0015 for x in supports):
+                    supports.append(candidate)
+                if len(supports) == 2:
+                    break
+        if len(resistances) < 2:
+            for multiple in (1.0, 2.0):
+                candidate = round(close_value + multiple * atr, 4)
+                if all(abs(candidate - x) / x > 0.0015 for x in resistances):
+                    resistances.append(candidate)
+                if len(resistances) == 2:
+                    break
+
+    return (supports[0] if len(supports) > 0 else None,
+            supports[1] if len(supports) > 1 else None,
+            resistances[0] if len(resistances) > 0 else None,
+            resistances[1] if len(resistances) > 1 else None)
 
 def calculate_snapshot(history: pd.DataFrame) -> pd.DataFrame:
     if history.empty: return pd.DataFrame()
@@ -120,7 +183,7 @@ def calculate_snapshot(history: pd.DataFrame) -> pd.DataFrame:
         avgv=volume.rolling(20,min_periods=20).mean(); volr=volume/avgv.replace(0,float('nan'))
         breakout_ref=high.shift(1).rolling(20,min_periods=20).max()
         i=len(g)-1; c=close.iloc[i]; m20=ma20.iloc[i]; m50=ma50.iloc[i]; m200=ma200.iloc[i]; r=rsi.iloc[i]
-        support1,support2,resistance1,resistance2=_support_resistance(high,low,c)
+        support1,support2,resistance1,resistance2=_support_resistance(high,low,c,atr_value=atr.iloc[i])
         if pd.isna(c) or pd.isna(avgval.iloc[i]): continue
         trend='DATA INSUFFICIENT' if pd.isna(m200) else 'BULLISH' if c>m20>m50>m200 else 'BEARISH' if c<m20<m50<m200 else 'SIDEWAYS'
         score,parts,label=_score_row(c,m20,m50,m200,r,macd.iloc[i],macd_signal.iloc[i],bb_up.iloc[i],bb_mid.iloc[i],bb_low.iloc[i],atr.iloc[i],volr.iloc[i],avgval.iloc[i],breakout_ref.iloc[i])
