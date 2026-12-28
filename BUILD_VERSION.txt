@@ -1,4 +1,4 @@
 ANAK HASIAN MASTER ANALISA SAHAM
-Build: Phase 2.4.2 TECHNICAL INDICATORS
+Build: Phase 2.4.3 SUPPORT RESISTANCE FALLBACK
 Architecture: Streamlit -> Neon PostgreSQL; GitHub Actions EOD workflow retained
 Provider: Yahoo Finance EOD (not official IDX feed)
