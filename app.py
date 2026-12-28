@@ -657,7 +657,7 @@ def render_stock_research() -> None:
     sr_cols = st.columns(4)
     for col, label, key in zip(sr_cols, ["Support 1", "Support 2", "Resistance 1", "Resistance 2"], ["support1", "support2", "resistance1", "resistance2"]):
         col.metric(label, fmt_idr(latest_ind.get(key)))
-    st.caption("MA dihitung dari Close EOD internal. Support/Resistance berasal dari pivot swing yang sudah terkonfirmasi; level yang belum tersedia ditampilkan sebagai —.")
+    st.caption("MA dihitung dari Close EOD internal. Support/Resistance memakai pivot swing terkonfirmasi; bila tidak cukup, sistem memakai ekstrem historis 20/60/120 sesi. ATR ±1x/2x hanya menjadi referensi volatilitas terakhir, bukan pivot terkonfirmasi.")
 
     with st.expander("Lihat chart dan indikator internal PostgreSQL", expanded=False):
         st.caption("Panel ini mempertahankan visualisasi berdasarkan OHLCV dan indikator yang disimpan di database ANAK HASIAN MASTER ANALISA SAHAM. Gunakan panel TradingView di atas untuk chart eksternal.")
