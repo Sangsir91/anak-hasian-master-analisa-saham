@@ -1,4 +1,4 @@
 ANAK HASIAN MASTER ANALISA SAHAM
-Build: Phase 2.4.0 CLOUD BACKGROUND EOD WORKER
-Features: persistent PostgreSQL queue, cloud worker, per-symbol progress, bounded retry, stale-job recovery, post-EOD technical refresh
+Build: Phase 2.4.2 TECHNICAL INDICATORS
+Architecture: Streamlit -> Neon PostgreSQL; GitHub Actions EOD workflow retained
 Provider: Yahoo Finance EOD (not official IDX feed)

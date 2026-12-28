@@ -1,8 +1,6 @@
-"""Cloud EOD worker for ANAK HASIAN MASTER ANALISA SAHAM.
-Run as a Render Background Worker. It polls PostgreSQL for queued EOD jobs.
-"""
+"""One-shot cloud EOD worker for GitHub Actions. Processes one queued DB job and exits."""
 from __future__ import annotations
-import os, time, traceback
+import os, time, traceback, argparse
 from datetime import datetime, timezone
 import pandas as pd
 import yfinance as yf
@@ -170,49 +168,25 @@ def run_job(engine,job):
     else:
         print(f"[{jid}] Completed with errors. Analysis refresh skipped; retry is required.")
 
-def main(once=False):
-    db = resolve_database_url(environ=os.environ)
-    if not db:
-        raise RuntimeError("DATABASE_URL environment variable is required")
-
-    engine = create_engine(db, pool_pre_ping=True, pool_recycle=1800)
+def main():
+    parser=argparse.ArgumentParser()
+    parser.add_argument("--once", action="store_true", help="Process one queued job and exit (GitHub Actions)")
+    args=parser.parse_args()
+    db=resolve_database_url(environ=os.environ)
+    if not db: raise RuntimeError("DATABASE_URL environment variable is required")
+    engine=create_engine(db,pool_pre_ping=True,pool_recycle=1800)
     ensure_schema(engine)
-
-    print("ANAK HASIAN EOD worker started.")
-
-    if once:
+    if args.once:
         recover_stale(engine)
-        job = claim_job(engine)
-
-        if job:
-            print(f"[{job['job_id']}] Processing queued EOD job.")
-            run_job(engine, job)
-            print(f"[{job['job_id']}] Worker finished.")
-        else:
-            print("No queued EOD job found.")
-
+        job=claim_job(engine)
+        if not job:
+            print("No queued EOD job found; exiting successfully.")
+            return
+        print(f"Processing EOD job {job['job_id']} ({job['period']})")
+        run_job(engine,job)
+        print(f"Finished EOD job {job['job_id']}")
         return
+    print("Continuous polling mode is disabled in the free GitHub Actions deployment.")
+    print("Use: python eod_worker.py --once")
 
-    while True:
-        try:
-            recover_stale(engine)
-            job = claim_job(engine)
-
-            if job:
-                run_job(engine, job)
-            else:
-                time.sleep(POLL_SECONDS)
-
-        except Exception:
-            traceback.print_exc()
-            time.sleep(POLL_SECONDS)
-
-
-if __name__ == "__main__":
-    import argparse
-
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--once", action="store_true")
-    args = parser.parse_args()
-
-    main(once=args.once)
+if __name__=="__main__": main()

@@ -47,3 +47,19 @@ Catatan: fitur ini adalah pembaruan manual satu klik. Penjadwalan AUTO EOD
 melalui workflow terjadwal merupakan komponen deployment terpisah dan belum
 diaktifkan oleh perubahan ini. Provider harga tetap Yahoo Finance, bukan feed
 resmi BEI.
+
+
+## Phase 2.4.1 — GitHub Actions EOD
+Cloud EOD processing uses GitHub Actions standard runners for this public repository; no paid Render Background Worker is required. See `GITHUB_ACTIONS_DEPLOYMENT_GUIDE_ID.md`.
+
+
+## Phase 2.4.2 — Technical Indicators Enhancement
+
+- Single Stock Research now displays MA20, MA50, MA200, Support 1/2 and Resistance 1/2 as explicit values.
+- Internal chart draws the moving averages and the latest support/resistance levels.
+- Indicator retrieval falls back to `stock_technical_snapshot` when `stock_technical_history` is missing or has no data for the selected symbol.
+- Support/resistance use confirmed five-session swing pivots with a 120-session lookback; levels are reference zones, not guaranteed reversal prices.
+- Screener and Strategy Lab tables expose the added levels.
+- Database changes are additive (`ADD COLUMN IF NOT EXISTS`); existing OHLCV, snapshots, Dynamic Top 150 and backtest records are retained.
+
+After deployment, open Strategy Lab and click **Jalankan / Perbarui Analisis** once to populate the new support/resistance fields for the latest EOD snapshot.

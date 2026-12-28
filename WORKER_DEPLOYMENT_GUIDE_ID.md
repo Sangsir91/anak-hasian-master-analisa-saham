@@ -1,3 +1,7 @@
+# SUPERSEDED — DO NOT DEPLOY PAID RENDER WORKER
+
+This guide is retained for historical reference only. Phase 2.4.1 uses GitHub Actions. Follow `GITHUB_ACTIONS_DEPLOYMENT_GUIDE_ID.md`.
+
 # Panduan Deployment — Phase 2.4.0 Cloud Background EOD Worker
 
 ## A. Upload source code

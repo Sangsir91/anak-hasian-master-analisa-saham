@@ -4,6 +4,7 @@ import json
 import os
 import time
 import uuid
+import requests
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -211,6 +212,14 @@ try:
             conn.execute(text(statement))
 except Exception as exc:
     st.error(f"Koneksi atau inisialisasi PostgreSQL gagal: {exc}")
+    st.stop()
+
+# Ensure technical snapshot columns exist before any workspace reads them.
+# This is additive-only and preserves all existing PostgreSQL records.
+try:
+    ensure_phase2_tables(engine)
+except Exception as exc:
+    st.error(f"Inisialisasi indikator teknikal gagal: {exc}")
     st.stop()
 
 
@@ -569,7 +578,7 @@ def render_screener(mode: str) -> None:
     else:
         st.info("Tidak ada kandidat yang memenuhi filter.")
     st.markdown('<div class="mas-section">Ranked Candidate List & Trading Plan</div>', unsafe_allow_html=True)
-    display_cols = ["symbol","company_name","sector","close","technical_score","candidate_label","trend",signal_col,"rsi14","macd","macd_signal","volume_ratio","avg_value20","breakout_reference","breakout_score","atr14",entry_col,stop_col,tp_col,"data_quality"]
+    display_cols = ["symbol","company_name","sector","close","technical_score","candidate_label","trend",signal_col,"rsi14","macd","macd_signal","volume_ratio","avg_value20","breakout_reference","support1","support2","resistance1","resistance2","ma20","ma50","ma200","breakout_score","atr14",entry_col,stop_col,tp_col,"data_quality"]
     display_cols = [c for c in display_cols if c in frame.columns]
     display = frame[display_cols].copy()
     if entry_col in display and stop_col in display and tp_col in display:
@@ -630,13 +639,25 @@ def render_stock_research() -> None:
         return
     history = history.sort_values("trade_date").tail(period_days)
     indicators = pd.DataFrame()
+    indicator_columns = "trade_date,ma20,ma50,ma200,bb_upper,bb_middle,bb_lower,rsi14,macd,macd_signal,atr14,volume_ratio,technical_score,support1,support2,resistance1,resistance2"
     if table_exists("stock_technical_history"):
-        indicators = safe_read("""SELECT trade_date,ma20,ma50,ma200,bb_upper,bb_middle,bb_lower,rsi14,macd,macd_signal,atr14,volume_ratio,technical_score
-          FROM stock_technical_history WHERE symbol=:s ORDER BY trade_date DESC LIMIT 520""", {"s":symbol})
-        if not indicators.empty:
-            indicators = indicators.sort_values("trade_date").tail(period_days)
-    elif not snap.empty:
-        indicators = snap[snap.symbol == symbol].copy()
+        indicators = safe_read(f"SELECT {indicator_columns} FROM stock_technical_history WHERE symbol=:s ORDER BY trade_date DESC LIMIT 520", {"s":symbol})
+    # Snapshot is the authoritative fallback when the historical feature table
+    # is absent OR exists but has no rows for this symbol.
+    if indicators.empty:
+        indicators = safe_read(f"SELECT {indicator_columns} FROM stock_technical_snapshot WHERE symbol=:s ORDER BY trade_date DESC LIMIT 520", {"s":symbol})
+    if not indicators.empty:
+        indicators = indicators.sort_values("trade_date").tail(period_days)
+
+    latest_ind = indicators.iloc[-1] if not indicators.empty else row
+    st.markdown('<div class="mas-section">Moving Averages · Support & Resistance</div>', unsafe_allow_html=True)
+    ma_cols = st.columns(3)
+    for col, label, key in zip(ma_cols, ["MA20", "MA50", "MA200"], ["ma20", "ma50", "ma200"]):
+        col.metric(label, fmt_idr(latest_ind.get(key)))
+    sr_cols = st.columns(4)
+    for col, label, key in zip(sr_cols, ["Support 1", "Support 2", "Resistance 1", "Resistance 2"], ["support1", "support2", "resistance1", "resistance2"]):
+        col.metric(label, fmt_idr(latest_ind.get(key)))
+    st.caption("MA dihitung dari Close EOD internal. Support/Resistance berasal dari pivot swing yang sudah terkonfirmasi; level yang belum tersedia ditampilkan sebagai —.")
 
     with st.expander("Lihat chart dan indikator internal PostgreSQL", expanded=False):
         st.caption("Panel ini mempertahankan visualisasi berdasarkan OHLCV dan indikator yang disimpan di database ANAK HASIAN MASTER ANALISA SAHAM. Gunakan panel TradingView di atas untuk chart eksternal.")
@@ -652,6 +673,13 @@ def render_stock_research() -> None:
                 for col, color, label in [("ma20","#0F8B8D","MA20"),("ma50","#D69B32","MA50"),("ma200","#7B61A8","MA200"),("bb_upper","#9AAAB8","BB Upper"),("bb_middle","#B9C5CF","BB Middle"),("bb_lower","#9AAAB8","BB Lower")]:
                     if col in ind and ind[col].notna().any():
                         fig.add_trace(go.Scatter(x=ind.trade_date,y=ind[col],mode="lines",name=label,line=dict(width=1.2,color=color)),row=1,col=1)
+            if not indicators.empty:
+                latest_levels = indicators.iloc[-1]
+                for key, label, color in [("support1","Support 1","#159B72"),("support2","Support 2","#70B99A"),("resistance1","Resistance 1","#E45B67"),("resistance2","Resistance 2","#C9858C")]:
+                    level = pd.to_numeric(pd.Series([latest_levels.get(key)]), errors="coerce").iloc[0]
+                    if pd.notna(level):
+                        fig.add_hline(y=float(level), line_dash="dash", line_width=1.2, line_color=color,
+                                      annotation_text=f"{label}: {float(level):,.0f}", annotation_position="right", row=1, col=1)
             fig.add_trace(go.Bar(x=chart.trade_date,y=chart.volume,name="Volume",marker_color="#8CA7BD",opacity=.65),row=2,col=1)
             fig.update_layout(height=590, template="plotly_white", margin=dict(l=10,r=10,t=30,b=10), xaxis_rangeslider_visible=False,
                               legend=dict(orientation="h",y=1.03,x=0), hovermode="x unified")
@@ -890,7 +918,22 @@ def render_eod_collection() -> None:
                         VALUES(:j,:s,'PENDING') ON CONFLICT(job_id,symbol) DO NOTHING"""),
                         [{"j": job_id, "s": sym} for sym in symbols],
                     )
-                st.success(f"Perintah scan diterima cloud. Job ID: {job_id}. Bapak boleh menutup browser atau membuat laptop Sleep setelah worker mengambil pekerjaan.")
+                gh_token = st.secrets.get("GITHUB_ACTIONS_TOKEN", "")
+                gh_repo = st.secrets.get("GITHUB_REPOSITORY", "Sangsir91/anak-hasian-master-analisa-saham")
+                if not gh_token:
+                    with engine.begin() as conn:
+                        conn.execute(text("UPDATE eod_scan_jobs SET status='DISPATCH_ERROR',message='Missing Streamlit secret GITHUB_ACTIONS_TOKEN' WHERE job_id=:j"), {"j": job_id})
+                    st.error("Antrean tersimpan, tetapi GitHub Actions belum dapat dipanggil. Administrator perlu mengatur GITHUB_ACTIONS_TOKEN di Streamlit Secrets.")
+                else:
+                    owner, repo = gh_repo.split('/', 1)
+                    api_url = f"https://api.github.com/repos/{owner}/{repo}/actions/workflows/eod_scan.yml/dispatches"
+                    response = requests.post(api_url, headers={"Accept":"application/vnd.github+json", "Authorization":f"Bearer {gh_token}", "X-GitHub-Api-Version":"2022-11-28"}, json={"ref":"main"}, timeout=20)
+                    if response.status_code == 204:
+                        st.success(f"Perintah scan dikirim ke GitHub Actions. Job ID: {job_id}. Bapak boleh menutup browser atau membuat laptop Sleep.")
+                    else:
+                        with engine.begin() as conn:
+                            conn.execute(text("UPDATE eod_scan_jobs SET status='DISPATCH_ERROR',message=:m WHERE job_id=:j"), {"m":f"GitHub dispatch HTTP {response.status_code}: {response.text[:500]}", "j":job_id})
+                        st.error(f"GitHub Actions gagal dipanggil (HTTP {response.status_code}). Periksa token dan izin Actions workflow.")
             except Exception as exc:
                 st.error(f"Gagal memasukkan pekerjaan ke antrean cloud: {str(exc)[:700]}")
 
@@ -961,7 +1004,7 @@ def render_data_logs() -> None:
 # -----------------------------------------------------------------------------
 # Navigation
 # -----------------------------------------------------------------------------
-st.sidebar.markdown('<div class="mas-brand">ANAK HASIAN</div><div class="mas-brand mas-brand-main">MASTER ANALISA SAHAM</div><div class="mas-subbrand">PROFESSIONAL EQUITY RESEARCH · BUILD 2.3.3.6</div>',unsafe_allow_html=True)
+st.sidebar.markdown('<div class="mas-brand">ANAK HASIAN</div><div class="mas-brand mas-brand-main">MASTER ANALISA SAHAM</div><div class="mas-subbrand">PROFESSIONAL EQUITY RESEARCH · BUILD 2.4.1</div>',unsafe_allow_html=True)
 st.sidebar.markdown("---")
 st.sidebar.markdown("**RESEARCH WORKSPACE**")
 workspace=["Executive Dashboard","Stock Screener — Daily","Stock Screener — Weekly","Single Stock Research","Strategy Lab","Portfolio Backtest Monitor","Data Center"]
