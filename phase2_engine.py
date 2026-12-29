@@ -1,8 +1,13 @@
 from __future__ import annotations
 import json
 import pandas as pd
-import streamlit as st
+try:
+    import streamlit as st
+except ModuleNotFoundError:  # Keep calculation helpers importable in worker/test environments.
+    st = None
 from sqlalchemy import text
+
+MODEL_VERSION = "3.8.0"
 
 PHASE21_DDL = """
 CREATE TABLE IF NOT EXISTS stock_technical_snapshot (
@@ -18,7 +23,9 @@ CREATE TABLE IF NOT EXISTS stock_technical_snapshot (
  candidate_label TEXT, data_quality TEXT,
  daily_entry NUMERIC(20,6), daily_stop_loss NUMERIC(20,6), daily_tp1 NUMERIC(20,6),
  swing_entry NUMERIC(20,6), swing_stop_loss NUMERIC(20,6), swing_tp1 NUMERIC(20,6),
+ daily_tp2 NUMERIC(20,6), swing_tp2 NUMERIC(20,6),
  support1 NUMERIC(20,6), support2 NUMERIC(20,6), resistance1 NUMERIC(20,6), resistance2 NUMERIC(20,6),
+ model_version TEXT NOT NULL DEFAULT 'V3.8.0',
  PRIMARY KEY(symbol, trade_date)
 );
 ALTER TABLE stock_technical_snapshot ADD COLUMN IF NOT EXISTS technical_score NUMERIC(8,2);
@@ -36,10 +43,13 @@ ALTER TABLE stock_technical_snapshot ADD COLUMN IF NOT EXISTS daily_tp1 NUMERIC(
 ALTER TABLE stock_technical_snapshot ADD COLUMN IF NOT EXISTS swing_entry NUMERIC(20,6);
 ALTER TABLE stock_technical_snapshot ADD COLUMN IF NOT EXISTS swing_stop_loss NUMERIC(20,6);
 ALTER TABLE stock_technical_snapshot ADD COLUMN IF NOT EXISTS swing_tp1 NUMERIC(20,6);
+ALTER TABLE stock_technical_snapshot ADD COLUMN IF NOT EXISTS daily_tp2 NUMERIC(20,6);
+ALTER TABLE stock_technical_snapshot ADD COLUMN IF NOT EXISTS swing_tp2 NUMERIC(20,6);
 ALTER TABLE stock_technical_snapshot ADD COLUMN IF NOT EXISTS support1 NUMERIC(20,6);
 ALTER TABLE stock_technical_snapshot ADD COLUMN IF NOT EXISTS support2 NUMERIC(20,6);
 ALTER TABLE stock_technical_snapshot ADD COLUMN IF NOT EXISTS resistance1 NUMERIC(20,6);
 ALTER TABLE stock_technical_snapshot ADD COLUMN IF NOT EXISTS resistance2 NUMERIC(20,6);
+ALTER TABLE stock_technical_snapshot ADD COLUMN IF NOT EXISTS model_version TEXT DEFAULT 'V3.8.0';
 CREATE TABLE IF NOT EXISTS stock_dynamic_universe (
  as_of_date DATE NOT NULL, symbol TEXT NOT NULL, liquidity_rank INTEGER NOT NULL,
  avg_value20 NUMERIC(24,2), close NUMERIC(20,6), trend TEXT,
@@ -165,60 +175,353 @@ def _support_resistance(high: pd.Series, low: pd.Series, close_value: float,
             resistances[0] if len(resistances) > 0 else None,
             resistances[1] if len(resistances) > 1 else None)
 
-def calculate_snapshot(history: pd.DataFrame) -> pd.DataFrame:
-    if history.empty: return pd.DataFrame()
-    history=history.copy(); history['trade_date']=pd.to_datetime(history['trade_date'])
-    results=[]
-    for symbol,g in history.groupby('symbol',sort=False):
-        g=g.sort_values('trade_date').drop_duplicates('trade_date').copy()
-        if len(g)<20: continue
-        close=pd.to_numeric(g['close'],errors='coerce'); high=pd.to_numeric(g['high'],errors='coerce'); low=pd.to_numeric(g['low'],errors='coerce')
-        volume=pd.to_numeric(g['volume'],errors='coerce').fillna(0); value=close*volume
-        ma20=close.rolling(20,min_periods=20).mean(); ma50=close.rolling(50,min_periods=50).mean(); ma200=close.rolling(200,min_periods=200).mean()
-        rsi=_rsi(close); ema12=close.ewm(span=12,adjust=False).mean(); ema26=close.ewm(span=26,adjust=False).mean()
-        macd=ema12-ema26; macd_signal=macd.ewm(span=9,adjust=False).mean(); bb_mid=ma20
-        bb_std=close.rolling(20,min_periods=20).std(); bb_up=bb_mid+2*bb_std; bb_low=bb_mid-2*bb_std
-        prev=close.shift(1); tr=pd.concat([(high-low),(high-prev).abs(),(low-prev).abs()],axis=1).max(axis=1)
-        atr=tr.rolling(14,min_periods=14).mean(); avgval=value.rolling(20,min_periods=20).mean()
-        avgv=volume.rolling(20,min_periods=20).mean(); volr=volume/avgv.replace(0,float('nan'))
-        breakout_ref=high.shift(1).rolling(20,min_periods=20).max()
-        i=len(g)-1; c=close.iloc[i]; m20=ma20.iloc[i]; m50=ma50.iloc[i]; m200=ma200.iloc[i]; r=rsi.iloc[i]
-        support1,support2,resistance1,resistance2=_support_resistance(high,low,c,atr_value=atr.iloc[i])
-        if pd.isna(c) or pd.isna(avgval.iloc[i]): continue
-        trend='DATA INSUFFICIENT' if pd.isna(m200) else 'BULLISH' if c>m20>m50>m200 else 'BEARISH' if c<m20<m50<m200 else 'SIDEWAYS'
-        score,parts,label=_score_row(c,m20,m50,m200,r,macd.iloc[i],macd_signal.iloc[i],bb_up.iloc[i],bb_mid.iloc[i],bb_low.iloc[i],atr.iloc[i],volr.iloc[i],avgval.iloc[i],breakout_ref.iloc[i])
-        quality='OK' if score is not None else 'DATA INSUFFICIENT'
-        daily='STRONG CANDIDATE' if score is not None and score>=85 and c>m20 and macd.iloc[i]>macd_signal.iloc[i] and volr.iloc[i]>=1.5 else 'BUY CANDIDATE' if score is not None and score>=75 and c>m20 and macd.iloc[i]>macd_signal.iloc[i] and volr.iloc[i]>=1.2 else 'WATCHLIST' if score is not None and score>=60 else '—'
-        swing='STRONG CANDIDATE' if score is not None and score>=85 and c>m20>m50>m200 and macd.iloc[i]>macd_signal.iloc[i] else 'BUY CANDIDATE' if score is not None and score>=75 and c>m20>m50>m200 else 'WATCHLIST' if score is not None and score>=60 and c>m200 else '—'
-        results.append({'symbol':symbol,'trade_date':g.trade_date.iloc[i].date(),'close':c,'ma20':m20,'ma50':m50,'ma200':m200,'rsi14':r,'macd':macd.iloc[i],'macd_signal':macd_signal.iloc[i],'bb_upper':bb_up.iloc[i],'bb_middle':bb_mid.iloc[i],'bb_lower':bb_low.iloc[i],'breakout_reference':breakout_ref.iloc[i],'atr14':atr.iloc[i],'avg_value20':avgval.iloc[i],'volume_ratio':volr.iloc[i],'trend':trend,'daily_signal':daily,'swing_signal':swing,'technical_score':score,'trend_score':parts[0],'momentum_score':parts[1],'volume_score':parts[2],'breakout_score':parts[3],'risk_score':parts[4],'candidate_label':label,'data_quality':quality,'daily_entry':c if score is not None else None,'daily_stop_loss':round(float(c-1.5*atr.iloc[i]),2) if score is not None else None,'daily_tp1':round(float(c+2*atr.iloc[i]),2) if score is not None else None,'swing_entry':c if score is not None else None,'swing_stop_loss':round(float(c-2*atr.iloc[i]),2) if score is not None else None,'swing_tp1':round(float(c+3*atr.iloc[i]),2) if score is not None else None,'support1':support1,'support2':support2,'resistance1':resistance1,'resistance2':resistance2})
+def calculate_snapshot(
+    history: pd.DataFrame,
+    *,
+    after_dates: dict[str, object] | None = None,
+    max_rows_per_symbol: int | None = None,
+) -> pd.DataFrame:
+    '''Calculate the latest snapshot, or missing recent history rows.
+
+    With ``after_dates`` supplied, only rows newer than each symbol's stored
+    technical-history date are returned. ``max_rows_per_symbol`` bounds
+    catch-up work while indicators are still calculated from the full input
+    window (normally the latest 260 EOD bars).
+    '''
+    if history.empty:
+        return pd.DataFrame()
+
+    history = history.copy()
+    history["trade_date"] = pd.to_datetime(history["trade_date"], errors="coerce")
+    history = history.dropna(subset=["symbol", "trade_date"])
+    results = []
+
+    for symbol, group in history.groupby("symbol", sort=False):
+        group = group.sort_values("trade_date").drop_duplicates("trade_date").copy()
+        if len(group) < 20:
+            continue
+
+        close = pd.to_numeric(group["close"], errors="coerce")
+        high = pd.to_numeric(group["high"], errors="coerce")
+        low = pd.to_numeric(group["low"], errors="coerce")
+        volume = pd.to_numeric(group["volume"], errors="coerce").fillna(0)
+        value = close * volume
+
+        ma20 = close.rolling(20, min_periods=20).mean()
+        ma50 = close.rolling(50, min_periods=50).mean()
+        ma200 = close.rolling(200, min_periods=200).mean()
+        rsi = _rsi(close)
+        ema12 = close.ewm(span=12, adjust=False).mean()
+        ema26 = close.ewm(span=26, adjust=False).mean()
+        macd = ema12 - ema26
+        macd_signal = macd.ewm(span=9, adjust=False).mean()
+        bb_middle = ma20
+        bb_std = close.rolling(20, min_periods=20).std()
+        bb_upper = bb_middle + 2 * bb_std
+        bb_lower = bb_middle - 2 * bb_std
+        previous_close = close.shift(1)
+        true_range = pd.concat(
+            [(high - low), (high - previous_close).abs(), (low - previous_close).abs()],
+            axis=1,
+        ).max(axis=1)
+        atr = true_range.rolling(14, min_periods=14).mean()
+        avg_value20 = value.rolling(20, min_periods=20).mean()
+        avg_volume20 = volume.rolling(20, min_periods=20).mean()
+        volume_ratio = volume / avg_volume20.replace(0, float("nan"))
+        breakout_reference = high.shift(1).rolling(20, min_periods=20).max()
+
+        if after_dates is None:
+            indices = [len(group) - 1]
+        else:
+            cutoff = after_dates.get(str(symbol))
+            if cutoff is None or pd.isna(cutoff):
+                indices = list(range(len(group)))
+            else:
+                cutoff_ts = pd.to_datetime(cutoff, errors="coerce")
+                indices = [i for i, d in enumerate(group["trade_date"]) if d > cutoff_ts]
+            if max_rows_per_symbol is not None:
+                indices = indices[-max(1, int(max_rows_per_symbol)):]
+
+        for i in indices:
+            c = close.iloc[i]
+            m20, m50, m200 = ma20.iloc[i], ma50.iloc[i], ma200.iloc[i]
+            r = rsi.iloc[i]
+            atr_value = atr.iloc[i]
+            avg_value = avg_value20.iloc[i]
+            vol_ratio = volume_ratio.iloc[i]
+            if pd.isna(c) or c <= 0 or pd.isna(avg_value):
+                continue
+
+            support1, support2, resistance1, resistance2 = _support_resistance(
+                high.iloc[:i + 1], low.iloc[:i + 1], c, atr_value=atr_value
+            )
+            trend = (
+                "DATA INSUFFICIENT" if pd.isna(m200)
+                else "BULLISH" if c > m20 > m50 > m200
+                else "BEARISH" if c < m20 < m50 < m200
+                else "SIDEWAYS"
+            )
+            score, parts, label = _score_row(
+                c, m20, m50, m200, r, macd.iloc[i], macd_signal.iloc[i],
+                bb_upper.iloc[i], bb_middle.iloc[i], bb_lower.iloc[i],
+                atr_value, vol_ratio, avg_value, breakout_reference.iloc[i],
+            )
+            quality = "OK" if score is not None else "DATA INSUFFICIENT"
+            daily = (
+                "STRONG CANDIDATE" if score is not None and score >= 85 and c > m20
+                and macd.iloc[i] > macd_signal.iloc[i] and vol_ratio >= 1.5
+                else "BUY CANDIDATE" if score is not None and score >= 75 and c > m20
+                and macd.iloc[i] > macd_signal.iloc[i] and vol_ratio >= 1.2
+                else "WATCHLIST" if score is not None and score >= 60 else "—"
+            )
+            swing = (
+                "STRONG CANDIDATE" if score is not None and score >= 85 and c > m20 > m50 > m200
+                and macd.iloc[i] > macd_signal.iloc[i]
+                else "BUY CANDIDATE" if score is not None and score >= 75 and c > m20 > m50 > m200
+                else "WATCHLIST" if score is not None and score >= 60 and c > m200 else "—"
+            )
+
+            # Initial plan targets 2R at TP1 and 3R at TP2.
+            # These are EOD research references, not guaranteed execution prices.
+            daily_stop = float(c - 1.0 * atr_value) if score is not None and pd.notna(atr_value) else None
+            daily_tp1 = float(c + 2.0 * atr_value) if score is not None and pd.notna(atr_value) else None
+            daily_tp2 = float(c + 3.0 * atr_value) if score is not None and pd.notna(atr_value) else None
+            swing_stop = float(c - 1.5 * atr_value) if score is not None and pd.notna(atr_value) else None
+            swing_tp1 = float(c + 3.0 * atr_value) if score is not None and pd.notna(atr_value) else None
+            swing_tp2 = float(c + 4.0 * atr_value) if score is not None and pd.notna(atr_value) else None
+            if daily_stop is not None and daily_stop <= 0:
+                daily_stop = None
+            if swing_stop is not None and swing_stop <= 0:
+                swing_stop = None
+
+            results.append({
+                "symbol": str(symbol),
+                "trade_date": group.trade_date.iloc[i].date(),
+                "close": c,
+                "ma20": m20, "ma50": m50, "ma200": m200,
+                "rsi14": r, "macd": macd.iloc[i], "macd_signal": macd_signal.iloc[i],
+                "bb_upper": bb_upper.iloc[i], "bb_middle": bb_middle.iloc[i], "bb_lower": bb_lower.iloc[i],
+                "breakout_reference": breakout_reference.iloc[i], "atr14": atr_value,
+                "avg_value20": avg_value, "volume_ratio": vol_ratio,
+                "trend": trend, "daily_signal": daily, "swing_signal": swing,
+                "technical_score": score, "trend_score": parts[0], "momentum_score": parts[1],
+                "volume_score": parts[2], "breakout_score": parts[3], "risk_score": parts[4],
+                "candidate_label": label, "data_quality": quality,
+                "daily_entry": c if score is not None else None,
+                "daily_stop_loss": daily_stop, "daily_tp1": daily_tp1, "daily_tp2": daily_tp2,
+                "swing_entry": c if score is not None else None,
+                "swing_stop_loss": swing_stop, "swing_tp1": swing_tp1, "swing_tp2": swing_tp2,
+                "support1": support1, "support2": support2,
+                "resistance1": resistance1, "resistance2": resistance2,
+            })
+
     return pd.DataFrame(results)
 
+
+def _table_exists(engine, table_name: str) -> bool:
+    query = text("SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name=:table_name)")
+    with engine.connect() as conn:
+        return bool(conn.execute(query, {"table_name": table_name}).scalar())
+
+
 def refresh_phase2(engine):
-    query='''SELECT symbol,trade_date,open,high,low,close,volume FROM (SELECT symbol,trade_date,open,high,low,close,volume,ROW_NUMBER() OVER(PARTITION BY symbol ORDER BY trade_date DESC) rn FROM stock_eod_history) q WHERE rn<=260 ORDER BY symbol,trade_date'''
-    with engine.connect() as conn: history=pd.read_sql(text(query),conn)
-    snapshot=calculate_snapshot(history)
-    if snapshot.empty: return 0,0
-    records=snapshot.where(pd.notna(snapshot),None).to_dict('records')
-    insert=text('''INSERT INTO stock_technical_snapshot
-    (symbol,trade_date,close,ma20,ma50,ma200,rsi14,macd,macd_signal,bb_upper,bb_middle,bb_lower,breakout_reference,atr14,avg_value20,volume_ratio,trend,daily_signal,swing_signal,technical_score,trend_score,momentum_score,volume_score,breakout_score,risk_score,candidate_label,data_quality,daily_entry,daily_stop_loss,daily_tp1,swing_entry,swing_stop_loss,swing_tp1,support1,support2,resistance1,resistance2)
-    VALUES(:symbol,:trade_date,:close,:ma20,:ma50,:ma200,:rsi14,:macd,:macd_signal,:bb_upper,:bb_middle,:bb_lower,:breakout_reference,:atr14,:avg_value20,:volume_ratio,:trend,:daily_signal,:swing_signal,:technical_score,:trend_score,:momentum_score,:volume_score,:breakout_score,:risk_score,:candidate_label,:data_quality,:daily_entry,:daily_stop_loss,:daily_tp1,:swing_entry,:swing_stop_loss,:swing_tp1,:support1,:support2,:resistance1,:resistance2)
-    ON CONFLICT(symbol,trade_date) DO UPDATE SET close=EXCLUDED.close,ma20=EXCLUDED.ma20,ma50=EXCLUDED.ma50,ma200=EXCLUDED.ma200,rsi14=EXCLUDED.rsi14,macd=EXCLUDED.macd,macd_signal=EXCLUDED.macd_signal,bb_upper=EXCLUDED.bb_upper,bb_middle=EXCLUDED.bb_middle,bb_lower=EXCLUDED.bb_lower,breakout_reference=EXCLUDED.breakout_reference,atr14=EXCLUDED.atr14,avg_value20=EXCLUDED.avg_value20,volume_ratio=EXCLUDED.volume_ratio,trend=EXCLUDED.trend,daily_signal=EXCLUDED.daily_signal,swing_signal=EXCLUDED.swing_signal,technical_score=EXCLUDED.technical_score,trend_score=EXCLUDED.trend_score,momentum_score=EXCLUDED.momentum_score,volume_score=EXCLUDED.volume_score,breakout_score=EXCLUDED.breakout_score,risk_score=EXCLUDED.risk_score,candidate_label=EXCLUDED.candidate_label,data_quality=EXCLUDED.data_quality,daily_entry=EXCLUDED.daily_entry,daily_stop_loss=EXCLUDED.daily_stop_loss,daily_tp1=EXCLUDED.daily_tp1,swing_entry=EXCLUDED.swing_entry,swing_stop_loss=EXCLUDED.swing_stop_loss,swing_tp1=EXCLUDED.swing_tp1,support1=EXCLUDED.support1,support2=EXCLUDED.support2,resistance1=EXCLUDED.resistance1,resistance2=EXCLUDED.resistance2,updated_at=NOW()''')
-    with engine.begin() as conn: conn.execute(insert,records)
-    asof=max(snapshot.trade_date); ranked=snapshot[snapshot.trade_date==asof].sort_values(['avg_value20','symbol'],ascending=[False,True]).head(150).copy(); ranked['liquidity_rank']=range(1,len(ranked)+1)
-    rank_records=ranked[['symbol','liquidity_rank','avg_value20','close','trend']].where(pd.notna(ranked[['symbol','liquidity_rank','avg_value20','close','trend']]),None).to_dict('records')
-    rank_insert=text('''INSERT INTO stock_dynamic_universe(as_of_date,symbol,liquidity_rank,avg_value20,close,trend) VALUES(:asof,:symbol,:liquidity_rank,:avg_value20,:close,:trend) ON CONFLICT(as_of_date,symbol) DO UPDATE SET liquidity_rank=EXCLUDED.liquidity_rank,avg_value20=EXCLUDED.avg_value20,close=EXCLUDED.close,trend=EXCLUDED.trend,updated_at=NOW()''')
-    with engine.begin() as conn: conn.execute(rank_insert,[dict(r,asof=asof) for r in rank_records])
-    return len(snapshot),len(ranked)
+    'Refresh latest snapshots, Dynamic Top 150, and missing technical-history rows.'
+    ensure_phase2_tables(engine)
+    query = '''
+        SELECT symbol,trade_date,open,high,low,close,volume
+        FROM (
+            SELECT symbol,trade_date,open,high,low,close,volume,
+                   ROW_NUMBER() OVER(PARTITION BY symbol ORDER BY trade_date DESC) rn
+            FROM stock_eod_history
+        ) q
+        WHERE rn<=260
+        ORDER BY symbol,trade_date
+    '''
+    with engine.connect() as conn:
+        history = pd.read_sql(text(query), conn)
+    snapshot = calculate_snapshot(history)
+    if snapshot.empty:
+        return 0, 0
+
+    asof = max(snapshot.trade_date)
+    ranked = (
+        snapshot[snapshot.trade_date == asof]
+        .sort_values(["avg_value20", "symbol"], ascending=[False, True])
+        .head(150).copy()
+    )
+    ranked["liquidity_rank"] = range(1, len(ranked) + 1)
+    ranked_symbols = set(ranked.symbol.astype(str))
+    rank_map = dict(zip(ranked.symbol.astype(str), ranked.liquidity_rank.astype(int)))
+
+    history_features = pd.DataFrame()
+    if _table_exists(engine, "stock_technical_history"):
+        with engine.connect() as conn:
+            existing = pd.read_sql(text("SELECT symbol, MAX(trade_date) AS latest_history_date FROM stock_technical_history GROUP BY symbol"), conn)
+        after_dates = {
+            str(row.symbol): row.latest_history_date
+            for row in existing.itertuples(index=False)
+        }
+        history_features = calculate_snapshot(
+            history, after_dates=after_dates, max_rows_per_symbol=20
+        )
+        if not history_features.empty:
+            bars = history[["symbol", "trade_date", "open", "high", "low", "volume"]].copy()
+            bars["trade_date"] = pd.to_datetime(bars.trade_date).dt.date
+            history_features = history_features.merge(
+                bars, on=["symbol", "trade_date"], how="left", validate="one_to_one"
+            )
+            min_history_date = min(history_features.trade_date)
+            max_history_date = max(history_features.trade_date)
+            with engine.connect() as conn:
+                past_members = pd.read_sql(text("""
+                    SELECT as_of_date, symbol, liquidity_rank
+                    FROM stock_dynamic_universe
+                    WHERE as_of_date BETWEEN :start_date AND :end_date
+                """), conn, params={"start_date": min_history_date, "end_date": max_history_date})
+            rank_by_date_symbol = {
+                (row.as_of_date, str(row.symbol)): int(row.liquidity_rank)
+                for row in past_members.itertuples(index=False)
+            }
+            # The just-computed ranking supersedes any previous membership for as-of date.
+            for symbol, rank in rank_map.items():
+                rank_by_date_symbol[(asof, symbol)] = rank
+            history_keys = [
+                (trade_date, str(symbol))
+                for trade_date, symbol in zip(history_features.trade_date, history_features.symbol)
+            ]
+            history_features["liquidity_rank"] = [rank_by_date_symbol.get(key) for key in history_keys]
+            history_features["is_dynamic_top150"] = [key in rank_by_date_symbol for key in history_keys]
+            history_features["model_version"] = MODEL_VERSION
+
+    snapshot = snapshot.copy()
+    snapshot["model_version"] = MODEL_VERSION
+    snapshot_records = snapshot.where(pd.notna(snapshot), None).to_dict("records")
+    snapshot_insert = text('''
+        INSERT INTO stock_technical_snapshot
+        (symbol,trade_date,close,ma20,ma50,ma200,rsi14,macd,macd_signal,bb_upper,bb_middle,bb_lower,
+         breakout_reference,atr14,avg_value20,volume_ratio,trend,daily_signal,swing_signal,
+         technical_score,trend_score,momentum_score,volume_score,breakout_score,risk_score,
+         candidate_label,data_quality,daily_entry,daily_stop_loss,daily_tp1,daily_tp2,
+         swing_entry,swing_stop_loss,swing_tp1,swing_tp2,support1,support2,resistance1,resistance2,model_version)
+        VALUES
+        (:symbol,:trade_date,:close,:ma20,:ma50,:ma200,:rsi14,:macd,:macd_signal,:bb_upper,:bb_middle,:bb_lower,
+         :breakout_reference,:atr14,:avg_value20,:volume_ratio,:trend,:daily_signal,:swing_signal,
+         :technical_score,:trend_score,:momentum_score,:volume_score,:breakout_score,:risk_score,
+         :candidate_label,:data_quality,:daily_entry,:daily_stop_loss,:daily_tp1,:daily_tp2,
+         :swing_entry,:swing_stop_loss,:swing_tp1,:swing_tp2,:support1,:support2,:resistance1,:resistance2,:model_version)
+        ON CONFLICT(symbol,trade_date) DO UPDATE SET
+         close=EXCLUDED.close,ma20=EXCLUDED.ma20,ma50=EXCLUDED.ma50,ma200=EXCLUDED.ma200,
+         rsi14=EXCLUDED.rsi14,macd=EXCLUDED.macd,macd_signal=EXCLUDED.macd_signal,
+         bb_upper=EXCLUDED.bb_upper,bb_middle=EXCLUDED.bb_middle,bb_lower=EXCLUDED.bb_lower,
+         breakout_reference=EXCLUDED.breakout_reference,atr14=EXCLUDED.atr14,
+         avg_value20=EXCLUDED.avg_value20,volume_ratio=EXCLUDED.volume_ratio,trend=EXCLUDED.trend,
+         daily_signal=EXCLUDED.daily_signal,swing_signal=EXCLUDED.swing_signal,
+         technical_score=EXCLUDED.technical_score,trend_score=EXCLUDED.trend_score,
+         momentum_score=EXCLUDED.momentum_score,volume_score=EXCLUDED.volume_score,
+         breakout_score=EXCLUDED.breakout_score,risk_score=EXCLUDED.risk_score,
+         candidate_label=EXCLUDED.candidate_label,data_quality=EXCLUDED.data_quality,
+         daily_entry=EXCLUDED.daily_entry,daily_stop_loss=EXCLUDED.daily_stop_loss,
+         daily_tp1=EXCLUDED.daily_tp1,daily_tp2=EXCLUDED.daily_tp2,
+         swing_entry=EXCLUDED.swing_entry,swing_stop_loss=EXCLUDED.swing_stop_loss,
+         swing_tp1=EXCLUDED.swing_tp1,swing_tp2=EXCLUDED.swing_tp2,
+         support1=EXCLUDED.support1,support2=EXCLUDED.support2,
+         resistance1=EXCLUDED.resistance1,resistance2=EXCLUDED.resistance2,
+         model_version=EXCLUDED.model_version,updated_at=NOW()
+    ''')
+    rank_records = ranked[["symbol", "liquidity_rank", "avg_value20", "close", "trend"]].where(
+        pd.notna(ranked[["symbol", "liquidity_rank", "avg_value20", "close", "trend"]]), None
+    ).to_dict("records")
+    rank_insert = text('''
+        INSERT INTO stock_dynamic_universe
+        (as_of_date,symbol,liquidity_rank,avg_value20,close,trend)
+        VALUES(:asof,:symbol,:liquidity_rank,:avg_value20,:close,:trend)
+        ON CONFLICT(as_of_date,symbol) DO UPDATE SET
+         liquidity_rank=EXCLUDED.liquidity_rank,avg_value20=EXCLUDED.avg_value20,
+         close=EXCLUDED.close,trend=EXCLUDED.trend,updated_at=NOW()
+    ''')
+
+    with engine.begin() as conn:
+        conn.execute(snapshot_insert, snapshot_records)
+        # Remove stale rows only for the snapshot date being rebuilt. Older
+        # snapshot history and the complete Master Registry are untouched.
+        snapshot_symbols = set(snapshot.symbol.astype(str))
+        existing_snapshot_symbols = conn.execute(
+            text("SELECT symbol FROM stock_technical_snapshot WHERE trade_date=:d"), {"d": asof}
+        ).scalars().all()
+        stale_snapshot_symbols = [s for s in existing_snapshot_symbols if str(s) not in snapshot_symbols]
+        if stale_snapshot_symbols:
+            conn.execute(
+                text("DELETE FROM stock_technical_snapshot WHERE trade_date=:d AND symbol=:s"),
+                [{"d": asof, "s": s} for s in stale_snapshot_symbols],
+            )
+
+        if ranked_symbols:
+            existing_members = conn.execute(
+                text("SELECT symbol FROM stock_dynamic_universe WHERE as_of_date=:d"), {"d": asof}
+            ).scalars().all()
+            stale_members = [s for s in existing_members if str(s) not in ranked_symbols]
+            if stale_members:
+                conn.execute(
+                    text("DELETE FROM stock_dynamic_universe WHERE as_of_date=:d AND symbol=:s"),
+                    [{"d": asof, "s": s} for s in stale_members],
+                )
+        conn.execute(rank_insert, [dict(row, asof=asof) for row in rank_records])
+
+        if not history_features.empty:
+            history_columns = [
+                "symbol", "trade_date", "open", "high", "low", "close", "volume",
+                "ma20", "ma50", "ma200", "rsi14", "macd", "macd_signal",
+                "bb_upper", "bb_middle", "bb_lower", "atr14", "avg_value20", "volume_ratio",
+                "breakout_reference", "trend_score", "momentum_score", "volume_score",
+                "breakout_score", "risk_score", "technical_score", "candidate_label",
+                "data_quality", "trend", "daily_signal", "swing_signal", "liquidity_rank",
+                "is_dynamic_top150", "model_version",
+            ]
+            history_records = history_features[history_columns].where(
+                pd.notna(history_features[history_columns]), None
+            ).to_dict("records")
+            history_insert = text('''
+                INSERT INTO stock_technical_history
+                (symbol,trade_date,open,high,low,close,volume,ma20,ma50,ma200,rsi14,macd,macd_signal,
+                 bb_upper,bb_middle,bb_lower,atr14,avg_value20,volume_ratio,breakout_reference,
+                 trend_score,momentum_score,volume_score,breakout_score,risk_score,technical_score,
+                 candidate_label,data_quality,trend,daily_signal,swing_signal,liquidity_rank,
+                 is_dynamic_top150,model_version,updated_at)
+                VALUES
+                (:symbol,:trade_date,:open,:high,:low,:close,:volume,:ma20,:ma50,:ma200,:rsi14,:macd,:macd_signal,
+                 :bb_upper,:bb_middle,:bb_lower,:atr14,:avg_value20,:volume_ratio,:breakout_reference,
+                 :trend_score,:momentum_score,:volume_score,:breakout_score,:risk_score,:technical_score,
+                 :candidate_label,:data_quality,:trend,:daily_signal,:swing_signal,:liquidity_rank,
+                 :is_dynamic_top150,:model_version,NOW())
+                ON CONFLICT(symbol,trade_date) DO UPDATE SET
+                 open=EXCLUDED.open,high=EXCLUDED.high,low=EXCLUDED.low,close=EXCLUDED.close,
+                 volume=EXCLUDED.volume,ma20=EXCLUDED.ma20,ma50=EXCLUDED.ma50,ma200=EXCLUDED.ma200,
+                 rsi14=EXCLUDED.rsi14,macd=EXCLUDED.macd,macd_signal=EXCLUDED.macd_signal,
+                 bb_upper=EXCLUDED.bb_upper,bb_middle=EXCLUDED.bb_middle,bb_lower=EXCLUDED.bb_lower,
+                 atr14=EXCLUDED.atr14,avg_value20=EXCLUDED.avg_value20,volume_ratio=EXCLUDED.volume_ratio,
+                 breakout_reference=EXCLUDED.breakout_reference,trend_score=EXCLUDED.trend_score,
+                 momentum_score=EXCLUDED.momentum_score,volume_score=EXCLUDED.volume_score,
+                 breakout_score=EXCLUDED.breakout_score,risk_score=EXCLUDED.risk_score,
+                 technical_score=EXCLUDED.technical_score,candidate_label=EXCLUDED.candidate_label,
+                 data_quality=EXCLUDED.data_quality,trend=EXCLUDED.trend,daily_signal=EXCLUDED.daily_signal,
+                 swing_signal=EXCLUDED.swing_signal,liquidity_rank=EXCLUDED.liquidity_rank,
+                 is_dynamic_top150=EXCLUDED.is_dynamic_top150,model_version=EXCLUDED.model_version,updated_at=NOW()
+            ''')
+            conn.execute(history_insert, history_records)
+
+    return len(snapshot), len(ranked)
 
 def render_phase2(engine):
+    if st is None:
+        raise RuntimeError("Streamlit is required to render the Strategy Lab UI.")
     ensure_phase2_tables(engine)
-    st.subheader('Phase 2.2.1 — Technical Scoring, Trading Plan & Backtesting')
-    st.caption('BUILD 2.2.1 | Dynamic Top 150 historis; Technical Score; breakout prior 20 sesi; portfolio backtest; position sizing; daily equity curve.')
-    if st.button('Jalankan / Perbarui Analisis — Phase 2.2.1',type='primary'):
+    st.subheader('V3.8.0 — Technical Scoring, Trading Plan & Backtesting')
+    st.caption('BUILD V3.8.0 | Dynamic Top 150, Technical Score, Risk Gate 1:2, TP1/TP2, support/resistance, dan portfolio backtest.')
+    if st.button('Jalankan / Perbarui Analisis — V3.8.0',type='primary'):
         with st.spinner('Menghitung indikator, skor, dan rencana transaksi...'):
             n,topn=refresh_phase2(engine)
         if n==0: st.warning('Belum ada data historis yang memenuhi minimal 20 sesi.')
-        else: st.success(f'Analisis Phase 2.2.1 diperbarui: {n:,} saham; Dynamic Top {topn} diperbarui.')
+        else: st.success(f'Analisis V3.8.0 diperbarui: {n:,} saham; Dynamic Top {topn} diperbarui.')
     latest=pd.read_sql(text('SELECT MAX(trade_date) d FROM stock_technical_snapshot'),engine); asof=latest.iloc[0]['d']
     if pd.isna(asof): st.info('Klik tombol analisis untuk membangun snapshot pertama.'); return
     st.caption(f'Tanggal data analisis: {asof}')
@@ -226,16 +529,16 @@ def render_phase2(engine):
     counts=pd.read_sql(text("SELECT COUNT(*) total,COUNT(*) FILTER(WHERE daily_signal<>'—') daily,COUNT(*) FILTER(WHERE swing_signal<>'—') swing,COUNT(*) FILTER(WHERE candidate_label='STRONG CANDIDATE') strong FROM stock_technical_snapshot WHERE trade_date=:d"),engine,params=params).iloc[0]
     a,b,c,d=st.columns(4); a.metric('Saham dianalisis',f"{int(counts.total):,}"); b.metric('Daily aktif',f"{int(counts.daily):,}"); c.metric('Swing aktif',f"{int(counts.swing):,}"); d.metric('Strong Candidate',f"{int(counts.strong):,}")
     tabs=st.tabs(['Dynamic Top 150','Daily Trading','Weekly Swing','Skor & Metodologi','Backtest Readiness'])
-    base='symbol,close,technical_score,candidate_label,trend,ma20,ma50,ma200,rsi14,macd,macd_signal,volume_ratio,avg_value20,atr14,breakout_reference,support1,support2,resistance1,resistance2,breakout_score,data_quality'
+    base='symbol,close,technical_score,candidate_label,trend,ma20,ma50,ma200,rsi14,macd,macd_signal,volume_ratio,avg_value20,atr14,breakout_reference,support1,support2,resistance1,resistance2,breakout_score,data_quality,model_version'
     with tabs[0]:
         df=pd.read_sql(text(f'''SELECT u.liquidity_rank,s.symbol,s.close,s.technical_score,s.candidate_label,s.trend,s.ma20,s.ma50,s.ma200,s.support1,s.support2,s.resistance1,s.resistance2,s.rsi14,s.macd,s.macd_signal,s.volume_ratio,s.avg_value20,s.atr14,s.data_quality FROM stock_dynamic_universe u JOIN stock_technical_snapshot s ON s.symbol=u.symbol AND s.trade_date=u.as_of_date WHERE u.as_of_date=:d ORDER BY u.liquidity_rank'''),engine,params=params)
         st.dataframe(df,use_container_width=True,hide_index=True); st.download_button('Unduh Dynamic Top 150 CSV',df.to_csv(index=False).encode('utf-8-sig'),'dynamic_top150_phase2_1_1.csv','text/csv')
     with tabs[1]:
-        cols=base+',daily_signal,daily_entry,daily_stop_loss,daily_tp1'
+        cols=base+',daily_signal,daily_entry,daily_stop_loss,daily_tp1,daily_tp2'
         df=pd.read_sql(text(f"SELECT {cols} FROM stock_technical_snapshot WHERE trade_date=:d AND daily_signal<>'—' ORDER BY technical_score DESC NULLS LAST,avg_value20 DESC"),engine,params=params)
         st.dataframe(df,use_container_width=True,hide_index=True); st.download_button('Unduh Daily Trading CSV',df.to_csv(index=False).encode('utf-8-sig'),'daily_trading_phase2_1_1.csv','text/csv')
     with tabs[2]:
-        cols=base+',swing_signal,swing_entry,swing_stop_loss,swing_tp1'
+        cols=base+',swing_signal,swing_entry,swing_stop_loss,swing_tp1,swing_tp2'
         df=pd.read_sql(text(f"SELECT {cols} FROM stock_technical_snapshot WHERE trade_date=:d AND swing_signal<>'—' ORDER BY technical_score DESC NULLS LAST,avg_value20 DESC"),engine,params=params)
         st.dataframe(df,use_container_width=True,hide_index=True); st.download_button('Unduh Weekly Swing CSV',df.to_csv(index=False).encode('utf-8-sig'),'weekly_swing_phase2_1_1.csv','text/csv')
     with tabs[3]:
@@ -245,8 +548,8 @@ def render_phase2(engine):
         st.markdown('**Support & Resistance**'); st.write('Support 1/2 dan Resistance 1/2 memakai pivot swing high/low lima sesi yang telah terkonfirmasi, dalam lookback maksimum 120 sesi. Level terdekat di bawah harga menjadi support; level terdekat di atas harga menjadi resistance. Level dapat kosong jika belum ada pivot yang memenuhi syarat.')
         st.markdown('**Definisi Breakout**'); st.write('Breakout reference = high tertinggi dari 20 sesi sebelumnya (tanpa memasukkan candle hari ini). Skor tertinggi diberikan saat close menembus resistance tersebut dan volume_ratio minimal 1,5.')
         st.markdown('**Rencana berbasis ATR (harga indikatif)**')
-        st.write('Daily: Entry referensi = harga penutupan, Stop Loss = Entry − 1,5 × ATR, TP1 = Entry + 2 × ATR. Weekly Swing: Entry referensi = harga penutupan, Stop Loss = Entry − 2 × ATR, TP1 = Entry + 3 × ATR.')
-        st.warning('Entry adalah harga referensi penutupan, bukan order otomatis atau jaminan eksekusi. Breakout dinilai terhadap high tertinggi 20 sesi sebelumnya. Skor dan parameter ini masih model awal dan wajib diuji historis.')
+        st.write('Daily: Entry referensi = harga penutupan, Stop Loss = Entry − 1 × ATR, TP1 = Entry + 2 × ATR (2R), TP2 = Entry + 3 × ATR (3R). Weekly Swing: Entry referensi = harga penutupan, Stop Loss = Entry − 1,5 × ATR, TP1 = Entry + 3 × ATR (2R), TP2 = Entry + 4 × ATR (±2,67R).')
+        st.warning('Entry adalah harga referensi penutupan, bukan order otomatis atau jaminan eksekusi. Rencana ATR V3.8.0 adalah baseline riset dan wajib diuji dengan backtest out-of-sample sebelum digunakan untuk keputusan transaksi.')
     with tabs[4]:
         from backtest_engine import (ensure_backtest_tables, get_history_coverage,
             load_ohlcv_history, build_historical_features, persist_historical_features,

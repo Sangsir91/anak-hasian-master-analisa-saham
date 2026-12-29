@@ -21,8 +21,8 @@ from tradingview_chart import build_tradingview_embed_html, normalize_idx_symbol
 from cloud_config import resolve_database_url
 
 # -----------------------------------------------------------------------------
-# ANAK HASIAN MASTER ANALISA SAHAM — Phase 2.3.3.6 One-Click EOD Update
-# UI refresh only. Analysis, snapshot and portfolio engines remain unchanged.
+# ANAK HASIAN MASTER ANALISA SAHAM — V3.8.0 Dynamic Universe & Risk-Gated Screening
+# Additive pipeline and screener update; existing master registry and OHLCV are preserved.
 # -----------------------------------------------------------------------------
 st.set_page_config(
     page_title="ANAK HASIAN MASTER ANALISA SAHAM | Professional Equity Research",
@@ -408,6 +408,20 @@ def latest_snapshot() -> tuple[Any, pd.DataFrame]:
     if asof is None or pd.isna(asof):
         return None, pd.DataFrame()
     frame = read_sql("SELECT * FROM stock_technical_snapshot WHERE trade_date=:d", {"d": asof})
+    # Dynamic Top 150 is a priority universe, not a deletion filter. Keep all
+    # snapshot rows and explicitly tag members versus outside opportunities.
+    universe = safe_read(
+        "SELECT symbol,liquidity_rank FROM stock_dynamic_universe WHERE as_of_date=:d",
+        {"d": asof},
+    )
+    if not universe.empty:
+        frame = frame.merge(universe, on="symbol", how="left")
+    else:
+        frame["liquidity_rank"] = pd.NA
+    frame["in_dynamic_top150"] = pd.to_numeric(frame["liquidity_rank"], errors="coerce").notna()
+    frame["universe_group"] = frame["in_dynamic_top150"].map(
+        {True: "IN TOP 150", False: "OUTSIDE TOP 150"}
+    )
     metadata = safe_read("SELECT symbol,company_name,sector,subsector,industry,board FROM stock_master_registry")
     if not metadata.empty:
         frame = frame.merge(metadata, on="symbol", how="left")
@@ -443,8 +457,11 @@ def render_executive_dashboard() -> None:
     with left:
         st.markdown('<div class="mas-section">Top 10 Technical Candidates</div>', unsafe_allow_html=True)
         if not snap.empty:
-            top = snap.sort_values(["technical_score", "avg_value20"], ascending=[False, False], na_position="last").head(10)
-            keep = [c for c in ["symbol", "close", "technical_score", "candidate_label", "trend", "daily_signal", "swing_signal"] if c in top.columns]
+            top = snap.sort_values(
+                ["in_dynamic_top150", "technical_score", "avg_value20"],
+                ascending=[False, False, False], na_position="last",
+            ).head(10)
+            keep = [c for c in ["liquidity_rank", "symbol", "close", "technical_score", "candidate_label", "trend", "daily_signal", "swing_signal", "universe_group"] if c in top.columns]
             st.dataframe(top[keep], use_container_width=True, hide_index=True)
         else:
             st.info("Snapshot teknikal belum tersedia. Jalankan analisis di Strategy Lab terlebih dahulu.")
@@ -480,7 +497,7 @@ def render_executive_dashboard() -> None:
                 if frame.empty:
                     st.info("Belum ada setup pada snapshot terakhir.")
                 else:
-                    cols_show = [c for c in ["symbol","close","technical_score","candidate_label","trend",signal,"daily_entry","daily_stop_loss","daily_tp1","swing_entry","swing_stop_loss","swing_tp1"] if c in frame.columns]
+                    cols_show = [c for c in ["liquidity_rank","symbol","close","technical_score","candidate_label","trend",signal,"daily_entry","daily_stop_loss","daily_tp1","daily_tp2","swing_entry","swing_stop_loss","swing_tp1","swing_tp2","universe_group"] if c in frame.columns]
                     st.dataframe(frame.sort_values("technical_score", ascending=False, na_position="last")[cols_show].head(15), use_container_width=True, hide_index=True)
     else:
         st.info("Monitor setup menunggu snapshot teknikal.")
@@ -495,26 +512,35 @@ def render_screener(mode: str) -> None:
     if snap.empty:
         st.warning("Snapshot teknikal belum tersedia. Jalankan pembaruan analisis terlebih dahulu.")
         return
+
     signal_col = "daily_signal" if mode == "DAILY" else "swing_signal"
-    entry_col, stop_col, tp_col = (("daily_entry", "daily_stop_loss", "daily_tp1") if mode == "DAILY"
-                                   else ("swing_entry", "swing_stop_loss", "swing_tp1"))
+    entry_col, stop_col, tp_col, tp2_col = (
+        ("daily_entry", "daily_stop_loss", "daily_tp1", "daily_tp2")
+        if mode == "DAILY" else
+        ("swing_entry", "swing_stop_loss", "swing_tp1", "swing_tp2")
+    )
     frame = snap[snap[signal_col].fillna("—").astype(str).ne("—")].copy()
     if not frame.empty:
         frame = frame.sort_values(["technical_score", "avg_value20"], ascending=[False, False], na_position="last")
-    st.caption(f"Snapshot EOD: {asof} · {len(frame):,} setup aktif · ranking Dynamic Top 150 tetap dipisahkan dari ranking teknikal.")
-    c1,c2,c3,c4 = st.columns(4)
+
+    st.caption(
+        f"Snapshot EOD: {asof} · {len(frame):,} setup aktif · "
+        "Dynamic Top 150 diprioritaskan; peluang di luar Top 150 tetap ditampilkan terpisah."
+    )
+    c1, c2, c3, c4 = st.columns(4)
+    top150_count = int(frame.get("in_dynamic_top150", pd.Series(False, index=frame.index)).fillna(False).sum())
+    candidate_count = int(frame.get("candidate_label", pd.Series(index=frame.index, dtype=object)).isin(["BUY CANDIDATE", "STRONG CANDIDATE"]).sum())
     screener_metrics = [
         ("Setup Aktif", fmt_int(len(frame)), "Kandidat pada snapshot terakhir", "blue"),
-        ("Strong Candidate", fmt_int((frame.get("candidate_label", pd.Series(dtype=str)) == "STRONG CANDIDATE").sum()), "Skor teknikal tertinggi", "green"),
-        ("Buy Candidate", fmt_int((frame.get("candidate_label", pd.Series(dtype=str)) == "BUY CANDIDATE").sum()), "Memenuhi kriteria kandidat", "amber"),
+        ("Setup Dynamic Top 150", fmt_int(top150_count), "Universe prioritas likuiditas", "cyan"),
+        ("Buy / Strong Candidate", fmt_int(candidate_count), "Label kandidat dari engine teknikal", "amber"),
         ("Data Quality OK", fmt_int((frame.get("data_quality", pd.Series(dtype=str)) == "OK").sum()), "Lolos pemeriksaan data", "teal"),
     ]
-    for col, item in zip((c1,c2,c3,c4), screener_metrics):
+    for col, item in zip((c1, c2, c3, c4), screener_metrics):
         with col:
             metric_card(item[0], item[1], item[2], item[3])
-    # Sector Explorer: clickable sector cards and a synchronized dropdown.
-    # Sector names are sourced only from stock_master_registry metadata; no
-    # sector classification is guessed when the registry mapping is empty.
+
+    # Sector Explorer: classification is sourced only from the registry.
     sector_key = f"{mode}_sector"
     sector_counts, unclassified_count = sector_breakdown(frame, "sector")
     sector_options = ["All"] + list(sector_counts.keys())
@@ -541,7 +567,8 @@ def render_screener(mode: str) -> None:
                              type="primary" if selected_card else "secondary", use_container_width=True):
                     st.session_state[sector_key] = sector_name
                     st.rerun()
-    f1,f2,f3,f4 = st.columns([1,1,1,1])
+
+    f1, f2, f3, f4 = st.columns([1, 1, 1, 1])
     with f1:
         category_options = ["All"] + sorted(frame.candidate_label.dropna().astype(str).unique().tolist()) if "candidate_label" in frame else ["All"]
         category = st.selectbox("Candidate Rating", category_options, key=f"{mode}_rating")
@@ -552,45 +579,115 @@ def render_screener(mode: str) -> None:
         sector = st.selectbox("Sector", sector_options, key=sector_key)
     with f4:
         min_score = st.slider("Minimum Technical Score", 0, 100, 60, key=f"{mode}_min_score")
-    search_col, liquidity_col, row_col = st.columns([1.5,1,1])
+    search_col, liquidity_col, row_col = st.columns([1.5, 1, 1])
     with search_col:
         query = st.text_input("Cari kode / nama emiten", key=f"{mode}_search", placeholder="Contoh: BBCA atau Bank Central Asia")
     with liquidity_col:
         min_avg_value = st.number_input("Min. nilai transaksi rata-rata (Rp)", min_value=0, value=0, step=100_000_000, key=f"{mode}_min_liq")
     with row_col:
         max_rows = st.selectbox("Baris ditampilkan", [10, 25, 50, 100, "Semua"], index=2, key=f"{mode}_rows")
-    if category != "All" and "candidate_label" in frame: frame = frame[frame.candidate_label == category]
-    if trend != "All" and "trend" in frame: frame = frame[frame.trend == trend]
+
+    if category != "All" and "candidate_label" in frame:
+        frame = frame[frame.candidate_label == category]
+    if trend != "All" and "trend" in frame:
+        frame = frame[frame.trend == trend]
     frame = filter_sector_frame(frame, sector, "sector")
-    if "technical_score" in frame: frame = frame[pd.to_numeric(frame.technical_score, errors="coerce").fillna(-1) >= min_score]
-    if "avg_value20" in frame: frame = frame[pd.to_numeric(frame.avg_value20, errors="coerce").fillna(0) >= min_avg_value]
+    if "technical_score" in frame:
+        frame = frame[pd.to_numeric(frame.technical_score, errors="coerce").fillna(-1) >= min_score]
+    if "avg_value20" in frame:
+        frame = frame[pd.to_numeric(frame.avg_value20, errors="coerce").fillna(0) >= min_avg_value]
     if query.strip():
         q = query.strip().upper()
         mask = frame.symbol.astype(str).str.upper().str.contains(q, na=False)
-        if "company_name" in frame: mask = mask | frame.company_name.astype(str).str.upper().str.contains(q, na=False)
+        if "company_name" in frame:
+            mask = mask | frame.company_name.astype(str).str.upper().str.contains(q, na=False)
         frame = frame[mask]
-    # Prioritized six are a convenience shortlist, not execution instructions.
-    st.markdown('<div class="mas-section">Top 6 Priority Watchlist</div>', unsafe_allow_html=True)
-    if not frame.empty:
-        top6 = frame.sort_values(["technical_score", "avg_value20"], ascending=[False,False], na_position="last").head(6).copy()
-        top6_cols = [c for c in ["symbol","close","technical_score","candidate_label","trend",signal_col,"volume_ratio"] if c in top6]
-        st.dataframe(top6[top6_cols], use_container_width=True, hide_index=True)
+
+    # Compute strategy-specific R multiple from the actual stored entry/SL/TP1.
+    entry = pd.to_numeric(frame.get(entry_col), errors="coerce")
+    stop = pd.to_numeric(frame.get(stop_col), errors="coerce")
+    target = pd.to_numeric(frame.get(tp_col), errors="coerce")
+    risk = entry - stop
+    reward = target - entry
+    frame["risk_reward"] = (reward / risk.where(risk > 0)).replace([float("inf"), -float("inf")], pd.NA)
+    actionable_labels = ["BUY CANDIDATE", "STRONG CANDIDATE"]
+    top150_flag = frame.get("in_dynamic_top150", pd.Series(False, index=frame.index)).fillna(False).astype(bool)
+    valid_plan = entry.gt(0) & stop.gt(0) & stop.lt(entry) & target.gt(entry)
+    gate_pass = (
+        top150_flag
+        & frame.get("data_quality", pd.Series("", index=frame.index)).eq("OK")
+        & frame.get("candidate_label", pd.Series("", index=frame.index)).isin(actionable_labels)
+        & frame.get(signal_col, pd.Series("", index=frame.index)).isin(actionable_labels)
+        & pd.to_numeric(frame["technical_score"], errors="coerce").ge(65)
+        & frame["risk_reward"].ge(2.0)
+        & valid_plan
+    ).fillna(False)
+    frame["risk_gate_status"] = gate_pass.map({True: "PASS", False: "NOT ACTIONABLE"})
+
+    # Keep the three views distinct: actionable Top 3, Top 10 priority, and
+    # secondary opportunities beyond the liquidity-selected Top 150.
+    in_universe = frame[top150_flag].copy()
+    outside_universe = frame[~top150_flag].copy()
+    top3 = frame[gate_pass].sort_values(
+        ["technical_score", "avg_value20"], ascending=[False, False], na_position="last"
+    ).head(3)
+    top10 = in_universe.sort_values(
+        ["technical_score", "avg_value20"], ascending=[False, False], na_position="last"
+    ).head(10)
+    outside_top = outside_universe.sort_values(
+        ["technical_score", "avg_value20"], ascending=[False, False], na_position="last"
+    ).head(10)
+
+    st.markdown('<div class="mas-section">Priority Selection · Top 3 / Top 10 / Outside Top 150</div>', unsafe_allow_html=True)
+    tab_top3, tab_top10, tab_outside = st.tabs([
+        f"Top 3 Actionable ({len(top3)})",
+        f"Top 10 Dynamic Top 150 ({len(top10)})",
+        f"Outside Top 150 ({len(outside_universe)})",
+    ])
+    priority_cols = [c for c in ["liquidity_rank", "symbol", "close", "technical_score", "candidate_label", "trend", signal_col, "risk_reward", "risk_gate_status", entry_col, stop_col, tp_col, tp2_col] if c in frame.columns]
+    with tab_top3:
+        st.caption("Risk Gate: Data Quality OK, label BUY/STRONG, skor minimal 65, berada dalam Dynamic Top 150, dan Risk/Reward TP1 minimal 1:2.")
+        if top3.empty:
+            st.info("Belum ada kandidat yang memenuhi seluruh Risk Gate. Sistem tidak memaksakan rekomendasi.")
+        else:
+            st.dataframe(top3[priority_cols], use_container_width=True, hide_index=True)
+    with tab_top10:
+        if top10.empty:
+            st.info("Belum ada setup aktif dari Dynamic Top 150 pada filter saat ini.")
+        else:
+            st.dataframe(top10[priority_cols], use_container_width=True, hide_index=True)
+    with tab_outside:
+        st.caption("Peluang di luar Top 150 tetap ditampilkan sebagai watchlist sekunder; tidak diprioritaskan untuk Top 3.")
+        if outside_top.empty:
+            st.info("Tidak ada peluang di luar Top 150 yang memenuhi filter saat ini.")
+        else:
+            st.dataframe(outside_top[priority_cols], use_container_width=True, hide_index=True)
+
+    st.markdown('<div class="mas-section">Top 6 Priority Watchlist · Dynamic Top 150</div>', unsafe_allow_html=True)
+    if not top10.empty:
+        st.dataframe(top10.head(6)[priority_cols], use_container_width=True, hide_index=True)
     else:
-        st.info("Tidak ada kandidat yang memenuhi filter.")
+        st.info("Belum ada kandidat Top 150 yang memenuhi filter.")
+
     st.markdown('<div class="mas-section">Ranked Candidate List & Trading Plan</div>', unsafe_allow_html=True)
-    display_cols = ["symbol","company_name","sector","close","technical_score","candidate_label","trend",signal_col,"rsi14","macd","macd_signal","volume_ratio","avg_value20","breakout_reference","support1","support2","resistance1","resistance2","ma20","ma50","ma200","breakout_score","atr14",entry_col,stop_col,tp_col,"data_quality"]
+    display_cols = [
+        "universe_group", "liquidity_rank", "symbol", "company_name", "sector", "close",
+        "technical_score", "candidate_label", "trend", signal_col, "rsi14", "macd", "macd_signal",
+        "volume_ratio", "avg_value20", "breakout_reference", "support1", "support2",
+        "resistance1", "resistance2", "ma20", "ma50", "ma200", "breakout_score", "atr14",
+        entry_col, stop_col, tp_col, tp2_col, "risk_reward", "risk_gate_status", "data_quality",
+    ]
     display_cols = [c for c in display_cols if c in frame.columns]
     display = frame[display_cols].copy()
-    if entry_col in display and stop_col in display and tp_col in display:
-        risk = pd.to_numeric(display[entry_col],errors="coerce") - pd.to_numeric(display[stop_col],errors="coerce")
-        reward = pd.to_numeric(display[tp_col],errors="coerce") - pd.to_numeric(display[entry_col],errors="coerce")
-        display["risk_reward"] = (reward / risk.where(risk.ne(0))).round(2)
-        display_cols.append("risk_reward")
     export_display = display.copy()
-    if max_rows != "Semua": display = display.head(int(max_rows))
+    if max_rows != "Semua":
+        display = display.head(int(max_rows))
     st.dataframe(display, use_container_width=True, hide_index=True)
-    dataframe_download(export_display, f"{mode.lower()}_screener_phase232.csv", "Unduh hasil screener CSV")
-    st.markdown('<div class="mas-warning">Candidate Rating menilai kualitas skor teknikal keseluruhan; Daily/Weekly Signal menilai kelayakan setup strategi. Entry adalah harga referensi penutupan EOD, bukan harga eksekusi otomatis. Hasil bukan instruksi beli/jual.</div>', unsafe_allow_html=True)
+    dataframe_download(export_display, f"{mode.lower()}_screener_v3_8.csv", "Unduh hasil screener CSV")
+    st.markdown(
+        '<div class="mas-warning">Risk Gate adalah filter penelitian, bukan jaminan hasil. Entry menggunakan harga referensi Close EOD; eksekusi aktual dapat berbeda karena gap, likuiditas, biaya, dan slippage. TP1/TP2 berbasis ATR dan perlu validasi backtest sebelum digunakan sebagai keputusan transaksi.</div>',
+        unsafe_allow_html=True,
+    )
 
 
 
@@ -638,16 +735,27 @@ def render_stock_research() -> None:
         st.info("Belum ada OHLCV PostgreSQL untuk saham ini.")
         return
     history = history.sort_values("trade_date").tail(period_days)
-    indicators = pd.DataFrame()
-    indicator_columns = "trade_date,ma20,ma50,ma200,bb_upper,bb_middle,bb_lower,rsi14,macd,macd_signal,atr14,volume_ratio,technical_score,support1,support2,resistance1,resistance2"
+    history_indicator_columns = "trade_date,ma20,ma50,ma200,bb_upper,bb_middle,bb_lower,rsi14,macd,macd_signal,atr14,volume_ratio,technical_score"
+    snapshot_indicator_columns = history_indicator_columns + ",support1,support2,resistance1,resistance2"
+    history_indicators = pd.DataFrame()
+    snapshot_indicators = pd.DataFrame()
     if table_exists("stock_technical_history"):
-        indicators = safe_read(f"SELECT {indicator_columns} FROM stock_technical_history WHERE symbol=:s ORDER BY trade_date DESC LIMIT 520", {"s":symbol})
-    # Snapshot is the authoritative fallback when the historical feature table
-    # is absent OR exists but has no rows for this symbol.
-    if indicators.empty:
-        indicators = safe_read(f"SELECT {indicator_columns} FROM stock_technical_snapshot WHERE symbol=:s ORDER BY trade_date DESC LIMIT 520", {"s":symbol})
-    if not indicators.empty:
-        indicators = indicators.sort_values("trade_date").tail(period_days)
+        history_indicators = safe_read(
+            f"SELECT {history_indicator_columns} FROM stock_technical_history WHERE symbol=:s ORDER BY trade_date DESC LIMIT 520",
+            {"s": symbol},
+        )
+    # Snapshot supplements history because it carries current support/resistance
+    # levels and may be fresher than the historical feature backfill.
+    snapshot_indicators = safe_read(
+        f"SELECT {snapshot_indicator_columns} FROM stock_technical_snapshot WHERE symbol=:s ORDER BY trade_date DESC LIMIT 520",
+        {"s": symbol},
+    )
+    if not history_indicators.empty or not snapshot_indicators.empty:
+        indicators = pd.concat([history_indicators, snapshot_indicators], ignore_index=True, sort=False)
+        indicators = indicators.sort_values("trade_date").drop_duplicates("trade_date", keep="last")
+        indicators = indicators.tail(period_days)
+    else:
+        indicators = pd.DataFrame()
 
     latest_ind = indicators.iloc[-1] if not indicators.empty else row
     st.markdown('<div class="mas-section">Moving Averages · Support & Resistance</div>', unsafe_allow_html=True)
@@ -937,70 +1045,33 @@ def render_eod_collection() -> None:
             except Exception as exc:
                 st.error(f"Gagal memasukkan pekerjaan ke antrean cloud: {str(exc)[:700]}")
 
-    @st.fragment(run_every="15s")
-    def render_cloud_job_monitor():
-        jobs = safe_read(
-            """
-            SELECT job_id,status,period,total_symbols,completed_symbols,
-                   success_count,no_data_count,error_count,
-                   rows_received,rows_upserted,created_at,started_at,
-                   finished_at,message
-            FROM eod_scan_jobs
-            ORDER BY created_at DESC
-            LIMIT 10
-            """
+    st.markdown('<div class="mas-section">Cloud EOD Job Monitor</div>', unsafe_allow_html=True)
+    jobs = safe_read(
+        """SELECT job_id,status,period,total_symbols,completed_symbols,success_count,no_data_count,error_count,
+        rows_received,rows_upserted,created_at,started_at,finished_at,message
+        FROM eod_scan_jobs ORDER BY created_at DESC LIMIT 10"""
+    )
+    if not jobs.empty:
+        latest_job = jobs.iloc[0]
+        total = int(latest_job.total_symbols or 0)
+        done = int(latest_job.completed_symbols or 0)
+        ratio = (done / total) if total else 0
+        st.progress(min(max(ratio, 0.0), 1.0), text=f"Progres pekerjaan terbaru: {done:,}/{total:,} simbol")
+        c1,c2,c3,c4 = st.columns(4)
+        c1.metric("Status", str(latest_job.status))
+        c2.metric("SUCCESS", fmt_int(latest_job.success_count))
+        c3.metric("NO_DATA", fmt_int(latest_job.no_data_count))
+        c4.metric("ERROR", fmt_int(latest_job.error_count))
+        st.dataframe(jobs, use_container_width=True, hide_index=True)
+        chosen = st.selectbox("Detail pekerjaan", jobs.job_id.tolist(), key="cloud_eod_job_detail")
+        detail = safe_read(
+            """SELECT symbol,status,attempts,rows_received,rows_upserted,latest_trade_date,message,started_at,finished_at
+            FROM eod_scan_job_items WHERE job_id=:j ORDER BY symbol""", {"j": chosen}
         )
-
-        if not jobs.empty:
-            latest_job = jobs.iloc[0]
-            total = int(latest_job.total_symbols or 0)
-            done = int(latest_job.completed_symbols or 0)
-            ratio = min(done / total, 1.0) if total else 0.0
-
-            st.progress(
-                ratio,
-                text=f"Progres pekerjaan terbaru: {done}/{total} saham"
-            )
-
-            c1, c2, c3, c4 = st.columns(4)
-            c1.metric("Status", str(latest_job.status))
-            c2.metric("SUCCESS", int(latest_job.success_count or 0))
-            c3.metric("NO_DATA", int(latest_job.no_data_count or 0))
-            c4.metric("ERROR", int(latest_job.error_count or 0))
-
-            st.dataframe(
-                jobs,
-                use_container_width=True,
-                hide_index=True
-            )
-
-            chosen = st.selectbox(
-                "Detail pekerjaan",
-                jobs.job_id.tolist(),
-                key="cloud_eod_job_detail"
-            )
-
-            detail = safe_read(
-                """
-                SELECT symbol,status,attempts,rows_received,rows_upserted,
-                       latest_trade_date,message
-                FROM eod_scan_job_items
-                WHERE job_id=:j
-                ORDER BY symbol
-                """,
-                {"j": chosen}
-            )
-
-            if not detail.empty:
-                st.dataframe(
-                    detail,
-                    use_container_width=True,
-                    hide_index=True
-                )
-        else:
-            st.info("Belum ada pekerjaan cloud.")
-
-    render_cloud_job_monitor()
+        if not detail.empty:
+            st.dataframe(detail, use_container_width=True, hide_index=True)
+    else:
+        st.info("Belum ada pekerjaan cloud. Worker harus aktif agar antrean yang dibuat dapat diproses.")
 
     recent = safe_read(
         "SELECT run_id,MIN(started_at) started_at,MAX(finished_at) finished_at,"
@@ -1041,7 +1112,7 @@ def render_data_logs() -> None:
 # -----------------------------------------------------------------------------
 # Navigation
 # -----------------------------------------------------------------------------
-st.sidebar.markdown('<div class="mas-brand">ANAK HASIAN</div><div class="mas-brand mas-brand-main">MASTER ANALISA SAHAM</div><div class="mas-subbrand">PROFESSIONAL EQUITY RESEARCH · BUILD 2.4.3</div>',unsafe_allow_html=True)
+st.sidebar.markdown('<div class="mas-brand">ANAK HASIAN</div><div class="mas-brand mas-brand-main">MASTER ANALISA SAHAM</div><div class="mas-subbrand">PROFESSIONAL EQUITY RESEARCH · BUILD V3.8.0</div>',unsafe_allow_html=True)
 st.sidebar.markdown("---")
 st.sidebar.markdown("**RESEARCH WORKSPACE**")
 workspace=["Executive Dashboard","Stock Screener — Daily","Stock Screener — Weekly","Single Stock Research","Strategy Lab","Portfolio Backtest Monitor","Data Center"]
@@ -1053,7 +1124,7 @@ if selected == "Data Center":
     data_pages=["Master Universe","Historical OHLCV","EOD Data Collection","Data Operations Log"]
     page=st.sidebar.radio("Data Center",data_pages,index=0,label_visibility="collapsed")
 st.sidebar.markdown("---")
-st.sidebar.caption("Backend: Phase 2.2.1 · PostgreSQL · Professional Research")
+st.sidebar.caption("Backend: V3.8.0 · PostgreSQL · Dynamic Top 150")
 st.sidebar.caption("UI: Analyst Terminal · Blue / Teal / Amber")
 st.sidebar.caption("Market data: YF_EOD unless stated otherwise")
 

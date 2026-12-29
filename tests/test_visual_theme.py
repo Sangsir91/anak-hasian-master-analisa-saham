@@ -44,12 +44,13 @@ def test_application_brand_identity_is_consistent():
     assert 'page_title="ANAK HASIAN MASTER ANALISA SAHAM | Professional Equity Research"' in src
     assert '<div class="mas-brand">ANAK HASIAN</div>' in src
     assert '<div class="mas-brand mas-brand-main">MASTER ANALISA SAHAM</div>' in src
-    assert 'BUILD 2.4.2' in src
+    assert 'BUILD V3.8.0' in src
 
 
 def test_technical_indicators_and_levels_are_exposed():
     src = source()
     for token in ("Moving Averages · Support & Resistance", "support1", "support2", "resistance1", "resistance2", "ma200"):
         assert token in src
-    assert "if indicators.empty:" in src
+    assert "history_indicator_columns" in src
+    assert 'drop_duplicates("trade_date", keep="last")' in src
     assert "stock_technical_snapshot WHERE symbol=:s" in src

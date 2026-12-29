@@ -1,14 +1,43 @@
-# ANAK HASIAN MASTER ANALISA SAHAM
+# ANAK HASIAN MASTER ANALISA SAHAM — V3.8.0
 
-Professional IDX Equity Research Dashboard — Daily Trading & Weekly Swing.
+Professional IDX Equity Research Dashboard untuk Daily Trading dan Weekly Swing.
 
-## Fitur utama
-- Executive Dashboard profesional.
-- Daily Trading Screener dan Weekly Swing Screener.
-- Sector Explorer berdasarkan mapping IDX-IC.
-- Single Stock Research dengan TradingView Advanced Chart, Bollinger Bands, Volume, RSI, dan MACD.
-- Strategy Lab, Historical Backtesting dan Portfolio Backtest Monitor.
-- Data Center untuk Master Universe, Historical OHLCV, EOD Data Collection dan Data Operations Log.
+## Fokus V3.8.0
+
+- Mempertahankan seluruh Master Registry dan OHLCV historis yang sudah ada.
+- Menjadikan `stock_technical_snapshot` sebagai snapshot analisis terbaru untuk dashboard.
+- Mengejar ketertinggalan `stock_technical_history` hingga 20 sesi terbaru per saham ketika EOD diperbarui.
+- Mempertahankan Dynamic Top 150 sebagai universe prioritas, tanpa menghapus peluang di luar Top 150.
+- Memisahkan Top 3 Actionable (Risk Gate), Top 10 Dynamic Top 150, dan peluang di luar Top 150.
+- Menambahkan TP2 untuk Daily Trading dan Weekly Swing.
+- Memperbaiki Single Stock Research agar menggabungkan technical history dengan snapshot terbaru, termasuk Support/Resistance.
+- Menambahkan jadwal EOD otomatis melalui GitHub Actions pada hari kerja pukul 17:15 WIB (10:15 UTC), selain pemicu manual dari aplikasi.
+- Menandai job sebagai `COMPLETED_ANALYSIS_FAILED` apabila pengumpulan EOD selesai tetapi refresh analisis gagal.
+
+## Formula rencana transaksi awal
+
+Level adalah referensi riset EOD, bukan harga eksekusi atau jaminan hasil.
+
+| Horizon | Stop Loss | TP1 | TP2 | R/R TP1 | R/R TP2 |
+|---|---:|---:|---:|---:|---:|
+| Daily Trading | 1.0 ATR | 2.0 ATR | 3.0 ATR | 1:2 | 1:3 |
+| Weekly Swing | 1.5 ATR | 3.0 ATR | 4.0 ATR | 1:2 | 1:2.67 |
+
+Top 3 Actionable hanya menampilkan saham yang berada dalam Dynamic Top 150, berstatus Data Quality OK, memiliki label dan sinyal BUY/STRONG CANDIDATE, skor minimal 65, rencana entry/SL/TP valid, dan R/R TP1 minimal 1:2. Bila tidak ada yang lolos, aplikasi menampilkan keadaan kosong; sistem tidak memaksakan kandidat.
+
+Parameter ATR ini merupakan baseline model V3.8.0 dan **harus divalidasi dengan backtest out-of-sample** sebelum dipakai sebagai keputusan transaksi nyata. Entry menggunakan Close EOD; harga eksekusi berikutnya dapat berbeda karena gap, biaya, slippage, likuiditas, dan kondisi pasar.
+
+## Arsitektur data
+
+- `stock_master_registry`: sumber referensi saham; seluruh kandidat tetap dipertahankan.
+- `stock_eod_history`: sumber OHLCV EOD.
+- `stock_dynamic_universe`: histori keanggotaan dan ranking Dynamic Top 150.
+- `stock_technical_history`: histori fitur, scoring dan sinyal; V3.8.0 mengisi sesi teknikal terbaru yang belum tersimpan (maksimum 20 sesi catch-up per saham per refresh).
+- `stock_technical_snapshot`: output analisis terbaru untuk screener dan dashboard.
+- `technical_indicators`: tabel indikator terpisah yang sudah ada pada instalasi tertentu; tidak menjadi sumber utama screener V3.8.0. Screener memakai history/snapshot.
+- `quantitative_scores` dan `trading_signals`: tabel terpisah yang tidak digunakan sebagai output utama V3.8.0; scoring dan signal yang aktif disimpan pada tabel technical history/snapshot.
+
+Tidak ada proses yang menghapus Master Registry atau OHLCV historis. Refresh hanya membersihkan baris snapshot dan Dynamic Top 150 yang sudah tidak termasuk komposisi baru pada tanggal yang sama; tanggal historis lain tetap dipertahankan.
 
 ## Menjalankan lokal
 
@@ -17,49 +46,21 @@ python -m pip install -r requirements.txt
 python -m streamlit run app.py
 ```
 
-Atur `DATABASE_URL` pada environment atau `.streamlit/secrets.toml` lokal. Gunakan PostgreSQL database `master_analysis_idx` yang sudah ada.
+Atur `DATABASE_URL` pada environment atau `.streamlit/secrets.toml` lokal. Jangan memasukkan password/connection string ke Git, ZIP publik, atau chat.
 
-## Deployment Streamlit Community Cloud
+## Deployment
 
-Ikuti `CLOUD_DEPLOYMENT_GUIDE_ID.md`. Paket ini mendukung pembacaan `DATABASE_URL` langsung dari Streamlit Cloud Secrets. Database harus dipindahkan ke PostgreSQL cloud; Streamlit Cloud tidak dapat mengakses `localhost` pada laptop.
+Ikuti `V3_8_DEPLOYMENT_GUIDE_ID.md` dan `GITHUB_ACTIONS_DEPLOYMENT_GUIDE_ID.md`. Deploy sebagai aplikasi privat dan lindungi Neon dengan secret. Workflow otomatis memerlukan GitHub Actions Secret `DATABASE_URL`; tombol manual dari aplikasi juga memerlukan Streamlit Secret `GITHUB_ACTIONS_TOKEN` dan `GITHUB_REPOSITORY`.
 
-## Keamanan
+GitHub cron menggunakan UTC. Jadwal 10:15 UTC berarti 17:15 WIB. Jadwal berjalan Senin–Jumat; GitHub cron tidak memahami kalender libur BEI, sehingga pada hari libur data terakhir yang tersedia dapat tetap menjadi tanggal snapshot.
 
-Jangan commit `.streamlit/secrets.toml`, connection string, `.env`, atau backup database. Untuk aplikasi yang memiliki menu operasi tulis, deploy sebagai private app dan batasi viewer.
+Sumber harga tetap Yahoo Finance EOD, bukan feed resmi BEI.
 
 ## Pengujian
 
 ```bash
+python -m compileall -q .
 python -m pytest tests -q
 ```
 
-
-## Phase 2.3.3.6 — One-click EOD update
-
-Halaman EOD Data Collection kini menyediakan satu tombol untuk memproses seluruh
-registry aktif. Pengguna tidak lagi mengatur ukuran batch atau urutan registry.
-Aplikasi membagi pekerjaan menjadi kelompok internal, mencatat status setiap
-simbol, mencoba ulang satu kali untuk error sementara, lalu menjalankan
-`refresh_phase2(engine)` untuk memperbarui snapshot teknikal dan Dynamic Top 150.
-Daily dan Weekly Screener membaca snapshot yang telah diperbarui.
-
-Catatan: fitur ini adalah pembaruan manual satu klik. Penjadwalan AUTO EOD
-melalui workflow terjadwal merupakan komponen deployment terpisah dan belum
-diaktifkan oleh perubahan ini. Provider harga tetap Yahoo Finance, bukan feed
-resmi BEI.
-
-
-## Phase 2.4.1 — GitHub Actions EOD
-Cloud EOD processing uses GitHub Actions standard runners for this public repository; no paid Render Background Worker is required. See `GITHUB_ACTIONS_DEPLOYMENT_GUIDE_ID.md`.
-
-
-## Phase 2.4.2 — Technical Indicators Enhancement
-
-- Single Stock Research now displays MA20, MA50, MA200, Support 1/2 and Resistance 1/2 as explicit values.
-- Internal chart draws the moving averages and the latest support/resistance levels.
-- Indicator retrieval falls back to `stock_technical_snapshot` when `stock_technical_history` is missing or has no data for the selected symbol.
-- Support/resistance use confirmed five-session swing pivots with a 120-session lookback; levels are reference zones, not guaranteed reversal prices.
-- Screener and Strategy Lab tables expose the added levels.
-- Database changes are additive (`ADD COLUMN IF NOT EXISTS`); existing OHLCV, snapshots, Dynamic Top 150 and backtest records are retained.
-
-After deployment, open Strategy Lab and click **Jalankan / Perbarui Analisis** once to populate the new support/resistance fields for the latest EOD snapshot.
+Uji otomatis memvalidasi fungsi perhitungan, rasio risiko/imbalan, catch-up technical history, utilitas data, konfigurasi cloud, dan kontrak visual source. Uji integrasi ke Neon harus dilakukan setelah deploy menggunakan secret database milik pengguna; paket ini tidak membawa kredensial dan tidak menjalankan migrasi pada database pengguna.

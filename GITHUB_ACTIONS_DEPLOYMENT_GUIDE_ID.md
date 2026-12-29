@@ -1,34 +1,33 @@
-# Phase 2.4.1 — GitHub Actions Cloud EOD Scanner (tanpa Render Worker)
+# V3.8.0 — GitHub Actions EOD Scanner
 
-## 1. Upload source
-Upload seluruh isi ZIP ini ke repository `Sangsir91/anak-hasian-master-analisa-saham`, branch `main`, replace file yang sama. Pastikan folder `.github/workflows/eod_scan.yml` ikut ter-upload. Jangan upload `.streamlit/secrets.toml` atau kredensial.
+## Secrets
 
-## 2. GitHub Actions secret
-Di GitHub repository: Settings → Secrets and variables → Actions → New repository secret.
-- Name: `DATABASE_URL`
-- Secret: Neon PostgreSQL connection string yang sama dengan aplikasi Streamlit.
+Repository → Settings → Secrets and variables → Actions:
 
-## 3. Streamlit Community Cloud secrets
-Di pengaturan aplikasi Streamlit → Settings → Secrets, tambahkan:
+- `DATABASE_URL`: Neon PostgreSQL connection string.
+
+Streamlit Community Cloud Secrets untuk pemicu manual:
 
 ```toml
-GITHUB_ACTIONS_TOKEN = "<GitHub fine-grained PAT>"
-GITHUB_REPOSITORY = "Sangsir91/anak-hasian-master-analisa-saham"
+GITHUB_ACTIONS_TOKEN = "<fine-grained PAT dengan Actions read/write>"
+GITHUB_REPOSITORY = "<owner>/<repository>"
 ```
 
-Buat fine-grained PAT dengan akses hanya ke repository ini dan permission Actions: Read and write. Token hanya disimpan di Streamlit Secrets, jangan commit ke GitHub dan jangan kirim lewat chat.
+Jangan commit atau mengirim kredensial ke chat.
 
-## 4. Enable Actions
-GitHub repository → Actions. Jika diminta, enable workflows. Pastikan workflow `ANAK HASIAN EOD Scan` tampil.
+## Cara kerja
 
-## 5. Cara operasi
-Klik Data Center → EOD Data Collection → konfirmasi → UPDATE & SCAN SELURUH SAHAM. Streamlit membuat job/items di Neon lalu memanggil GitHub workflow_dispatch. GitHub runner memproses antrean dan keluar setelah satu job selesai. Laptop/HP boleh sleep atau browser ditutup.
+- Tombol manual aplikasi membuat `eod_scan_jobs` dan `eod_scan_job_items`, lalu memanggil GitHub `workflow_dispatch`. Workflow menjalankan `python eod_worker.py --once`.
+- Jadwal otomatis menjalankan `python eod_worker.py --scheduled`. Worker membuat satu job idempoten per tanggal UTC dan memasukkan semua saham dengan `registry_status='ACTIVE'` dari `stock_master_registry`.
+- Jadwal: 10:15 UTC = 17:15 WIB, Senin–Jumat.
+- Concurrency group mencegah dua EOD workflow berjalan bersamaan.
+- Setiap saham dicatat di `eod_scan_job_items` dan `data_collection_log`.
+- Status `NO_DATA` tidak mengeluarkan saham dari Master Registry.
+- Setelah EOD sukses tanpa status ERROR, worker menjalankan `refresh_phase2()` untuk menghitung snapshot, catch-up technical history, dan Dynamic Top 150.
+- Jika refresh analisis gagal, job ditandai `COMPLETED_ANALYSIS_FAILED` dan workflow gagal agar masalah terlihat.
 
-## 6. Biaya dan batasan
-GitHub menyatakan standard GitHub-hosted runners gratis dan unlimited untuk repository public. Jangan gunakan larger runners. GitHub Actions tetap tunduk pada batas waktu job; workflow diberi timeout 350 menit. Jika proses melebihi batas, perlu rancangan resume/chunking tambahan. Repository public berarti kode dapat dilihat publik. Lindungi database dengan secret dan jangan menyimpan data pribadi/credential di repository.
+## Batasan
 
-## 7. Penting
-- Hapus/tidak perlu membuat Render Background Worker; tidak perlu layanan Render berbayar.
-- Yahoo Finance tetap sumber data EOD (bukan feed resmi BEI).
-- Streamlit Secrets dan GitHub Actions Secrets adalah dua tempat terpisah: `GITHUB_ACTIONS_TOKEN` berada di Streamlit; `DATABASE_URL` berada di GitHub Actions Secrets.
-- Gunakan Neon pooled URL untuk koneksi normal. Jangan tampilkan URL/password di screenshot/chat.
+GitHub cron menggunakan UTC, dapat terlambat beberapa menit, dan tidak memakai kalender libur BEI. Pada tanggal libur bursa, snapshot dapat tetap menggunakan tanggal perdagangan terakhir yang tersedia dari Yahoo Finance. Sumber harga adalah Yahoo Finance EOD, bukan feed resmi BEI.
+
+Workflow memiliki timeout 350 menit. Bila job mencapai batas waktu, gunakan job monitor dan mekanisme recovery item stale yang sudah ada; jangan membuat job duplikat tanpa memeriksa antrean.

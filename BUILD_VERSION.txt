@@ -1,4 +1,4 @@
 ANAK HASIAN MASTER ANALISA SAHAM
-Build: Phase 2.4.3 SUPPORT RESISTANCE FALLBACK
-Architecture: Streamlit -> Neon PostgreSQL; GitHub Actions EOD workflow retained
+Build: V3.8.0 DYNAMIC TOP 150 + PIPELINE CATCH-UP + RISK-GATED DAILY/WEEKLY
+Architecture: Streamlit -> Neon PostgreSQL; GitHub Actions manual and scheduled EOD workflow
 Provider: Yahoo Finance EOD (not official IDX feed)
