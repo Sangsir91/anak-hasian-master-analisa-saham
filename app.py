@@ -937,7 +937,7 @@ def render_eod_collection() -> None:
             except Exception as exc:
                 st.error(f"Gagal memasukkan pekerjaan ke antrean cloud: {str(exc)[:700]}")
 
-    @st.fragment(run_every="5s")
+    @st.fragment(run_every="15s")
     def render_cloud_job_monitor():
         jobs = safe_read(
             """
