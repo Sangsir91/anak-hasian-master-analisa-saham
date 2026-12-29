@@ -1004,7 +1004,7 @@ def render_data_logs() -> None:
 # -----------------------------------------------------------------------------
 # Navigation
 # -----------------------------------------------------------------------------
-st.sidebar.markdown('<div class="mas-brand">ANAK HASIAN</div><div class="mas-brand mas-brand-main">MASTER ANALISA SAHAM</div><div class="mas-subbrand">PROFESSIONAL EQUITY RESEARCH · BUILD 2.4.1</div>',unsafe_allow_html=True)
+st.sidebar.markdown('<div class="mas-brand">ANAK HASIAN</div><div class="mas-brand mas-brand-main">MASTER ANALISA SAHAM</div><div class="mas-subbrand">PROFESSIONAL EQUITY RESEARCH · BUILD 2.4.3</div>',unsafe_allow_html=True)
 st.sidebar.markdown("---")
 st.sidebar.markdown("**RESEARCH WORKSPACE**")
 workspace=["Executive Dashboard","Stock Screener — Daily","Stock Screener — Weekly","Single Stock Research","Strategy Lab","Portfolio Backtest Monitor","Data Center"]
