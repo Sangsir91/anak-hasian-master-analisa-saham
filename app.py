@@ -937,33 +937,70 @@ def render_eod_collection() -> None:
             except Exception as exc:
                 st.error(f"Gagal memasukkan pekerjaan ke antrean cloud: {str(exc)[:700]}")
 
-    st.markdown('<div class="mas-section">Cloud EOD Job Monitor</div>', unsafe_allow_html=True)
-    jobs = safe_read(
-        """SELECT job_id,status,period,total_symbols,completed_symbols,success_count,no_data_count,error_count,
-        rows_received,rows_upserted,created_at,started_at,finished_at,message
-        FROM eod_scan_jobs ORDER BY created_at DESC LIMIT 10"""
-    )
-    if not jobs.empty:
-        latest_job = jobs.iloc[0]
-        total = int(latest_job.total_symbols or 0)
-        done = int(latest_job.completed_symbols or 0)
-        ratio = (done / total) if total else 0
-        st.progress(min(max(ratio, 0.0), 1.0), text=f"Progres pekerjaan terbaru: {done:,}/{total:,} simbol")
-        c1,c2,c3,c4 = st.columns(4)
-        c1.metric("Status", str(latest_job.status))
-        c2.metric("SUCCESS", fmt_int(latest_job.success_count))
-        c3.metric("NO_DATA", fmt_int(latest_job.no_data_count))
-        c4.metric("ERROR", fmt_int(latest_job.error_count))
-        st.dataframe(jobs, use_container_width=True, hide_index=True)
-        chosen = st.selectbox("Detail pekerjaan", jobs.job_id.tolist(), key="cloud_eod_job_detail")
-        detail = safe_read(
-            """SELECT symbol,status,attempts,rows_received,rows_upserted,latest_trade_date,message,started_at,finished_at
-            FROM eod_scan_job_items WHERE job_id=:j ORDER BY symbol""", {"j": chosen}
+    @st.fragment(run_every="5s")
+    def render_cloud_job_monitor():
+        jobs = safe_read(
+            """
+            SELECT job_id,status,period,total_symbols,completed_symbols,
+                   success_count,no_data_count,error_count,
+                   rows_received,rows_upserted,created_at,started_at,
+                   finished_at,message
+            FROM eod_scan_jobs
+            ORDER BY created_at DESC
+            LIMIT 10
+            """
         )
-        if not detail.empty:
-            st.dataframe(detail, use_container_width=True, hide_index=True)
-    else:
-        st.info("Belum ada pekerjaan cloud. Worker harus aktif agar antrean yang dibuat dapat diproses.")
+
+        if not jobs.empty:
+            latest_job = jobs.iloc[0]
+            total = int(latest_job.total_symbols or 0)
+            done = int(latest_job.completed_symbols or 0)
+            ratio = min(done / total, 1.0) if total else 0.0
+
+            st.progress(
+                ratio,
+                text=f"Progres pekerjaan terbaru: {done}/{total} saham"
+            )
+
+            c1, c2, c3, c4 = st.columns(4)
+            c1.metric("Status", str(latest_job.status))
+            c2.metric("SUCCESS", int(latest_job.success_count or 0))
+            c3.metric("NO_DATA", int(latest_job.no_data_count or 0))
+            c4.metric("ERROR", int(latest_job.error_count or 0))
+
+            st.dataframe(
+                jobs,
+                use_container_width=True,
+                hide_index=True
+            )
+
+            chosen = st.selectbox(
+                "Detail pekerjaan",
+                jobs.job_id.tolist(),
+                key="cloud_eod_job_detail"
+            )
+
+            detail = safe_read(
+                """
+                SELECT symbol,status,attempts,rows_received,rows_upserted,
+                       latest_trade_date,message
+                FROM eod_scan_job_items
+                WHERE job_id=:j
+                ORDER BY symbol
+                """,
+                {"j": chosen}
+            )
+
+            if not detail.empty:
+                st.dataframe(
+                    detail,
+                    use_container_width=True,
+                    hide_index=True
+                )
+        else:
+            st.info("Belum ada pekerjaan cloud.")
+
+    render_cloud_job_monitor()
 
     recent = safe_read(
         "SELECT run_id,MIN(started_at) started_at,MAX(finished_at) finished_at,"
