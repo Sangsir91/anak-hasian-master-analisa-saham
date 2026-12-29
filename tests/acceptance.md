@@ -1,3 +1,4 @@
+[acceptance.md](https://github.com/user-attachments/files/36947575/acceptance.md)
 # Phase 2.3.2 acceptance checklist
 - [x] Phase 2.2.1 analysis/backtest/portfolio engines retained from supplied baseline.
 - [x] Strategy Lab labels unified to Phase 2.2.1.
