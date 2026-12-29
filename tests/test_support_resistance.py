@@ -32,3 +32,22 @@ def test_calculate_snapshot_includes_ma_and_support_resistance_fields():
         assert column in result.columns
     assert pd.notna(result.iloc[0]["ma20"])
     assert pd.notna(result.iloc[0]["ma200"])
+
+
+def test_support_resistance_uses_recent_extrema_when_no_confirmed_pivots():
+    # Monotonic history has no confirmed swing pivot; recent extrema still
+    # provide observed levels on both sides of the latest close.
+    low = pd.Series(range(80, 100), dtype=float)
+    high = low + 5.0
+    levels = engine._support_resistance(high, low, 98.5, lookback=120)
+    assert levels[0] is not None and levels[0] < 98.5
+    assert levels[2] is not None and levels[2] > 98.5
+
+
+def test_support_resistance_uses_atr_reference_only_when_historical_side_missing():
+    low = pd.Series([10, 11, 12, 13, 14, 15, 16, 17], dtype=float)
+    high = low + 1.0
+    levels = engine._support_resistance(high, low, 17.5, lookback=120, atr_value=1.2)
+    assert levels[0] is not None and levels[0] < 17.5
+    assert levels[2] is not None and levels[2] > 17.5
+    assert levels[3] is not None and levels[3] > levels[2]
