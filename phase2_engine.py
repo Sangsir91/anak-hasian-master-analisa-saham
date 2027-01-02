@@ -318,6 +318,50 @@ def calculate_snapshot(
     return pd.DataFrame(results)
 
 
+def _nullable_int_series(values, index=None) -> pd.Series:
+    """Build an object-backed Series of Python ints/None for SQL INTEGER fields."""
+    normalized = [None if value is None or pd.isna(value) else int(value) for value in values]
+    return pd.Series(normalized, index=index, dtype=object)
+
+
+def _records_for_db(frame: pd.DataFrame) -> list[dict]:
+    """Convert a DataFrame into DB-safe Python records.
+
+    Pandas preserves float NaN when ``where(..., None)`` is applied to a
+    float64 column. That is unsafe for nullable PostgreSQL INTEGER columns
+    such as ``stock_technical_history.liquidity_rank``. Convert every scalar
+    missing value to Python None and NumPy scalars to native Python values.
+    """
+    records: list[dict] = []
+    for record in frame.to_dict("records"):
+        clean_record = {}
+        for key, value in record.items():
+            try:
+                missing = pd.isna(value)
+            except (TypeError, ValueError):
+                missing = False
+            if isinstance(missing, bool) and missing:
+                clean_record[key] = None
+                continue
+            # numpy.bool_ and other scalar boolean results are not always
+            # instances of bool, so normalize the scalar result carefully.
+            if not isinstance(missing, (list, tuple, dict)):
+                try:
+                    if bool(missing):
+                        clean_record[key] = None
+                        continue
+                except (TypeError, ValueError):
+                    pass
+            if hasattr(value, "item"):
+                try:
+                    value = value.item()
+                except (TypeError, ValueError):
+                    pass
+            clean_record[key] = value
+        records.append(clean_record)
+    return records
+
+
 def _table_exists(engine, table_name: str) -> bool:
     query = text("SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name=:table_name)")
     with engine.connect() as conn:
@@ -389,13 +433,18 @@ def refresh_phase2(engine):
                 (trade_date, str(symbol))
                 for trade_date, symbol in zip(history_features.trade_date, history_features.symbol)
             ]
-            history_features["liquidity_rank"] = [rank_by_date_symbol.get(key) for key in history_keys]
+            rank_values = [rank_by_date_symbol.get(key) for key in history_keys]
+            # Keep missing historical universe membership as actual None, not
+            # float NaN: liquidity_rank is PostgreSQL INTEGER.
+            history_features["liquidity_rank"] = _nullable_int_series(
+                rank_values, index=history_features.index
+            )
             history_features["is_dynamic_top150"] = [key in rank_by_date_symbol for key in history_keys]
             history_features["model_version"] = MODEL_VERSION
 
     snapshot = snapshot.copy()
     snapshot["model_version"] = MODEL_VERSION
-    snapshot_records = snapshot.where(pd.notna(snapshot), None).to_dict("records")
+    snapshot_records = _records_for_db(snapshot)
     snapshot_insert = text('''
         INSERT INTO stock_technical_snapshot
         (symbol,trade_date,close,ma20,ma50,ma200,rsi14,macd,macd_signal,bb_upper,bb_middle,bb_lower,
@@ -428,9 +477,9 @@ def refresh_phase2(engine):
          resistance1=EXCLUDED.resistance1,resistance2=EXCLUDED.resistance2,
          model_version=EXCLUDED.model_version,updated_at=NOW()
     ''')
-    rank_records = ranked[["symbol", "liquidity_rank", "avg_value20", "close", "trend"]].where(
-        pd.notna(ranked[["symbol", "liquidity_rank", "avg_value20", "close", "trend"]]), None
-    ).to_dict("records")
+    rank_records = _records_for_db(
+        ranked[["symbol", "liquidity_rank", "avg_value20", "close", "trend"]]
+    )
     rank_insert = text('''
         INSERT INTO stock_dynamic_universe
         (as_of_date,symbol,liquidity_rank,avg_value20,close,trend)
@@ -477,9 +526,7 @@ def refresh_phase2(engine):
                 "data_quality", "trend", "daily_signal", "swing_signal", "liquidity_rank",
                 "is_dynamic_top150", "model_version",
             ]
-            history_records = history_features[history_columns].where(
-                pd.notna(history_features[history_columns]), None
-            ).to_dict("records")
+            history_records = _records_for_db(history_features[history_columns])
             history_insert = text('''
                 INSERT INTO stock_technical_history
                 (symbol,trade_date,open,high,low,close,volume,ma20,ma50,ma200,rsi14,macd,macd_signal,
